@@ -56,6 +56,23 @@ const activityFixture = () => {
       readTurns30: row.skill === 'alpha' ? 2 : 1, tasks30: row.skill === 'alpha' ? 2 : 1 }));
   return data;
 };
+const mechanismFixture = () => ({
+  ...activityFixture(),
+  mechanisms: {
+    schema: 1, metric: 'mechanism_observed_actions', timeZone: 'Asia/Shanghai', asOf: '2026-10-25',
+    scope: 'main_sessions', coverage: 'available_source_logs_only',
+    activity: [
+      { date: '2026-09-25', mechanism: 'checkpoint_read', task: 3, turn: 1 },
+      { date: '2026-10-20', mechanism: 'checkpoint_read', task: 1, turn: 1 },
+      { date: '2026-10-21', mechanism: 'checkpoint_read', task: 1, turn: 1 },
+      { date: '2026-10-21', mechanism: 'checkpoint_write', task: 1, turn: 1 },
+      { date: '2026-10-22', mechanism: 'event_read', task: 2, turn: 1 },
+      { date: '2026-10-22', mechanism: 'event_write', task: 2, turn: 1 },
+      { date: '2026-10-23', mechanism: 'agent_dispatch', task: 2, turn: 2 },
+      { date: '2026-10-25', mechanism: 'validation_run', task: 1, turn: 2 }
+    ]
+  }
+});
 const scopedFixture = () => ({
   ...fixture(), schema: 2, usageScopeSchema: 1, skills: activityFixture().skills,
   usage: [
@@ -76,6 +93,15 @@ const scopedFixture = () => ({
     { date: '2026-09-07', session: 13, scope: 'auto_review', model: 'codex-auto-review', effort: 'low' }
   ]
 });
+const dimensionFixture = () => {
+  const data = scopedFixture();
+  data.usage.push({ ...data.usage[0], date: '2026-08-05', session: 21, model: 'old-model', effort: 'legacy' });
+  data.tasks.push(
+    { date: '2026-09-28', startedDate: '2026-09-07', session: 22, scope: 'task', model: 'task-only', effort: 'xhigh', started: true, completed: true, duration: 2 },
+    { date: '2026-09-07', startedDate: '2026-08-30', session: 23, scope: 'task', model: 'prior-start', effort: 'ultra', started: true, completed: true, duration: 2 });
+  data.compactions.push({ date: '2026-09-07', session: 24, scope: 'task', model: 'compaction-only', effort: 'low' });
+  return data;
+};
 const historyFixture = () => {
   const data = scopedFixture();
   data.refresh.history = { schema: 1, retainedFiles: 2, recoveredFiles: 1, skippedCaches: 3, startDate: '2026-08-05' };
@@ -98,6 +124,14 @@ const metadataFixture = () => {
   }
   return data;
 };
+const inventoryFixture = () => {
+  const data = metadataFixture();
+  data.skills.inventorySchema = 1; data.skills.inventoryAsOf = '2026-10-01'; data.skills.inventoryScope = 'known_local_skill_roots';
+  data.skills.inventory = [{ skill: 'alpha', source: 'personal', status: 'available', name: '研究助手', description: '财务对账', copies: 1 },
+    { skill: 'fresh-report', source: 'personal', status: 'available', name: '报告工具', description: '报告交付', copies: 1 },
+    { skill: 'duplicate', source: 'plugin', status: 'ambiguous', name: '', description: '', copies: 2 }];
+  return data;
+};
 const reply = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
@@ -107,18 +141,37 @@ function harness({ local = '{invalid', session = '{}', storageThrows = false, tr
   function element(id, dataset = {}) {
     const classes = new Set();
     const attrs = {};
-    return { id, dataset, value: '', textContent: '', innerHTML: '', disabled: false, checked: true,
+    return { id, dataset, value: '', textContent: '', innerHTML: '', disabled: false, checked: true, open: false, hidden: false,
       selectedOptions: [{ textContent: 'Total Token' }],
       classList: { toggle(name, force) { const yes = force === undefined ? !classes.has(name) : force; yes ? classes.add(name) : classes.delete(name); },
         add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } },
       setAttribute(name, value) { attrs[name] = String(value); }, getAttribute(name) { return attrs[name]; },
-      focus() { focused = this; }, closest() { return null; }
+      removeAttribute(name) { delete attrs[name]; },
+      focus() { focused = this; }, closest(selector) { return selector === 'th' ? this.header || null : null; }
     };
   }
   for (const match of html.matchAll(/\bid="([^"]+)"/g)) elements.set('#' + match[1], element(match[1]));
   const tabs = [...html.matchAll(/class="tab" data-page="([^"]+)"/g)]
     .map((match, index) => { const tab = element(match[1] + '-tab', { page: match[1] }); tab.setAttribute('aria-selected', index === 0); return tab; });
   const prefs = ['break', 'dist', 'compact'].map(key => element(key, { pref: key }));
+  const skillScopes = [...html.matchAll(/<button\b[^>]*\bdata-skill-scope="([^"]+)"[^>]*>/g)]
+    .map(match => element('skill-scope-' + match[1], { skillScope: match[1] }));
+  let sortMarkup, skillSorts = [];
+  function skillSortButtons() {
+    const markup = elements.get('#skillTableHead').innerHTML;
+    if (markup !== sortMarkup) {
+      sortMarkup = markup; skillSorts = [];
+      for (const match of markup.matchAll(/<th\b([^>]*)>([\s\S]*?)<\/th>/g)) {
+        const button = match[2].match(/<button\b[^>]*\bdata-skill-sort="([^"]+)"[^>]*>/);
+        if (!button) continue;
+        const header = element('skill-header-' + button[1]), control = element('skill-sort-' + button[1], { skillSort: button[1] });
+        const direction = match[1].match(/\baria-sort="([^"]+)"/);
+        if (direction) header.setAttribute('aria-sort', direction[1]);
+        control.header = header; skillSorts.push(control);
+      }
+    }
+    return skillSorts;
+  }
   const close = element('info-close');
   elements.get('#infoModal').classList.add('hidden');
   const events = {};
@@ -129,12 +182,18 @@ function harness({ local = '{invalid', session = '{}', storageThrows = false, tr
       if (selector === '.info-close') return close;
       const pref = selector.match(/^\[data-pref="(.+)"\]$/);
       if (pref) return prefs.find(item => item.dataset.pref === pref[1]);
+      const scope = selector.match(/\[data-skill-scope="([^"]+)"\]$/);
+      if (scope) return skillScopes.find(item => item.dataset.skillScope === scope[1]);
+      const sort = selector.match(/\[data-skill-sort="([^"]+)"\]$/);
+      if (sort) return skillSortButtons().find(item => item.dataset.skillSort === sort[1]);
       if (!elements.has(selector)) throw Error('Missing HTML element: ' + selector);
       return elements.get(selector);
     },
     querySelectorAll(selector) {
       if (selector === '.tab') return tabs;
       if (selector === '[data-pref]') return prefs;
+      if (selector === '[data-skill-scope]') return skillScopes;
+      if (selector.endsWith('[data-skill-sort]')) return skillSortButtons();
       if (selector === '#skillTrend .skill-day') return [];
       if (selector.startsWith('.pref-') || selector === '[data-range]') return [];
       return selector.split(',').map(item => this.querySelector(item));
@@ -153,7 +212,7 @@ function harness({ local = '{invalid', session = '{}', storageThrows = false, tr
     fetch: async (url, options) => { calls.push({ url, options }); return api(url, options); } });
   vm.runInContext(translations === undefined ? translationScript : 'const SKILL_DESCRIPTION_ZH = ' + JSON.stringify(translations) + ';', context);
   vm.runInContext(script, context);
-  return { elements, tabs, timers, timerDelays, calls, events, run: code => vm.runInContext(code, context),
+  return { elements, tabs, skillScopes, skillSortButtons, timers, timerDelays, calls, events, run: code => vm.runInContext(code, context),
     api(handler) { api = handler; }, tick() { const next = timers.shift(); assert.ok(next, 'a poll is pending'); next(); },
     focus: () => focused, data: value => { context.synthetic = value; } };
 }
@@ -508,7 +567,7 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     await h.run('loadData()');
     h.elements.get('#model').value = 'a'; h.elements.get('#effort').value = 'high';
     h.elements.get('#usageScope').value = 'auto_review'; h.run('changeUsageScope()');
-    assert.match(h.elements.get('#effort').innerHTML, /value="high"/);
+    assert.doesNotMatch(h.elements.get('#effort').innerHTML, /value="high"/, 'efforts belonging only to another model are no longer offered');
     assert.equal(h.elements.get('#model').value, 'a'); assert.equal(h.elements.get('#effort').value, '');
     assert.equal(h.run('totals(filter(U)).total'), 100, 'scope migration must not retain an unavailable model-effort combination');
   });
@@ -535,6 +594,51 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     assert.equal(h.run('JSON.stringify(skillView)'), skills);
     h.elements.get('#model').value = ''; h.elements.get('#model').onchange();
     assert.equal(h.elements.get('#effort').value, 'medium'); assert.equal(h.run('totals(filter(U)).total'), 100);
+  });
+  await test('model and effort choices follow business dates, including task-only and compaction-only observations', async () => {
+    const h = harness();
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : dimensionFixture()));
+    h.run('initialize()'); await flush();
+    const options = id => [...h.elements.get(id).innerHTML.matchAll(/<option value="([^"]*)"/g)].map(match => match[1]).filter(Boolean);
+    assert.deepEqual(options('#model'), ['a', 'b', 'compaction-only', 'task-only']);
+    h.elements.get('#start').value = h.elements.get('#end').value = '2026-09-07'; h.elements.get('#end').onchange();
+    assert.deepEqual(options('#model'), ['a', 'b', 'compaction-only', 'task-only'], 'request start dates control inclusion even when completion crosses the window');
+    assert.equal(h.elements.get('#usagePreset').value, 'custom');
+    h.elements.get('#model').value = 'task-only'; h.elements.get('#model').onchange();
+    assert.deepEqual(options('#effort'), ['xhigh']); assert.equal(h.run('totals(filter(U)).total'), 0);
+    assert.equal(h.run('filter(D.tasks, taskDate).length'), 1);
+    h.tabs.find(tab => tab.dataset.page === 'eff').onclick();
+    assert.equal(h.elements.get('#model').value, 'task-only'); assert.match(h.elements.get('#effCards').innerHTML, /去重请求[\s\S]*?>1</);
+    h.elements.get('#model').value = 'compaction-only'; h.elements.get('#model').onchange();
+    assert.deepEqual(options('#effort'), ['low']); assert.equal(h.run('filter(D.compactions).length'), 1);
+    assert.equal(h.tabs.find(tab => tab.dataset.page === 'eff').getAttribute('aria-selected'), 'true');
+  });
+  await test('valid selected dimensions remain explicit in empty periods and invalid dates while all history restores old choices', async () => {
+    const h = harness();
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : dimensionFixture()));
+    h.run('initialize()'); await flush();
+    h.elements.get('#model').value = 'task-only'; h.elements.get('#model').onchange();
+    h.elements.get('#effort').value = 'xhigh'; h.elements.get('#effort').onchange();
+    h.tabs.find(tab => tab.dataset.page === 'eff').onclick();
+    h.elements.get('#usagePreset').value = 'today'; h.elements.get('#usagePreset').onchange();
+    assert.equal(h.elements.get('#model').value, 'task-only'); assert.equal(h.elements.get('#effort').value, 'xhigh');
+    assert.match(h.elements.get('#model').innerHTML, /task-only（本期无记录）/);
+    assert.match(h.elements.get('#effort').innerHTML, /xhigh（本期无记录）/);
+    assert.equal(h.run('totals(filter(U)).total'), 0); assert.equal(h.run('filter(D.tasks, taskDate).length'), 0);
+    assert.match(h.elements.get('#effCards').innerHTML, /去重请求[\s\S]*?>0</);
+    h.elements.get('#start').value = ''; h.elements.get('#start').onchange();
+    assert.equal(h.elements.get('#model').value, 'task-only'); assert.equal(h.elements.get('#effort').value, 'xhigh');
+    assert.match(h.elements.get('#usageRangeError').textContent, /完整/);
+    assert.match(h.elements.get('#model').innerHTML, /value="old-model"/, 'invalid dates temporarily retain the full candidate list');
+    assert.equal(h.elements.get('#eff').classList.contains('hidden'), true);
+    h.elements.get('#usagePreset').value = 'all'; h.elements.get('#usagePreset').onchange();
+    assert.equal(h.elements.get('#start').value, '2026-08-05'); assert.equal(h.elements.get('#model').value, 'task-only');
+    assert.doesNotMatch(h.elements.get('#model').innerHTML, /task-only（本期无记录）/);
+    assert.match(h.elements.get('#model').innerHTML, /value="old-model"/);
+    assert.equal(h.elements.get('#eff').classList.contains('hidden'), false);
+    h.elements.get('#model').value = 'old-model'; h.elements.get('#model').onchange();
+    assert.equal(h.elements.get('#effort').value, ''); assert.match(h.elements.get('#effort').innerHTML, /value="legacy"/);
+    assert.equal(h.run('totals(filter(U)).total'), 100);
   });
   await test('scope and date presets advance with new snapshots while storage is unavailable', async () => {
     const h = harness({ storageThrows: true }); let data = scopedFixture(), version = 'v1';
@@ -728,12 +832,12 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     h.elements.get('#skillObservation').value = 'unobserved'; h.elements.get('#skillObservation').onchange();
     assert.deepEqual(report().rows.map(row => row.skill), ['archive']);
     assert.deepEqual(report().summary, { activeSkills: 0, readTurns: 0, mainTasks: 0, skillTurnRecords: 0 });
-    h.elements.get('#skillObservation').value = 'duplicate'; h.elements.get('#skillObservation').onchange();
-    assert.deepEqual(report().rows.map(row => row.skill), ['alpha', 'pack:alpha']);
-    h.elements.get('#skillObservation').value = 'single'; h.elements.get('#skillObservation').onchange();
-    assert.equal(report().rows.length, 5); assert.equal(report().summary.readTurns, 3);
-    h.elements.get('#skillObservation').value = 'unknown'; h.elements.get('#skillObservation').onchange();
+    h.elements.get('#skillObservation').value = 'review'; h.elements.get('#skillObservation').onchange();
+    assert.deepEqual(report().rows.map(row => row.skill), ['alpha', 'mystery', 'pack:alpha']);
+    h.elements.get('#skillObservation').value = 'all'; h.elements.get('#skillObservation').onchange();
+    h.elements.get('#skillSource').value = 'unknown'; h.elements.get('#skillSource').onchange();
     assert.equal(report().rows[0].skill, 'mystery');
+    h.elements.get('#skillSource').value = 'all'; h.elements.get('#skillSource').onchange();
     h.elements.get('#skillObservation').value = 'active'; h.elements.get('#skillObservation').onchange();
     assert.equal(report().rows.length, 6);
     h.elements.get('#skillObservation').value = 'all'; h.elements.get('#skillObservation').onchange();
@@ -1141,12 +1245,9 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     assert.equal(h.focus().id, 'infoButton');
   });
   await test('inventory scope adds current definitions without adding historical reads', async () => {
-    const h = harness(), data = metadataFixture();
-    data.skills.inventorySchema = 1; data.skills.inventoryAsOf = '2026-10-01'; data.skills.inventoryScope = 'known_local_skill_roots';
-    data.skills.inventory = [{ skill: 'alpha', source: 'personal', status: 'available', name: '研究助手', description: '财务对账', copies: 1 },
-      { skill: 'fresh-report', source: 'personal', status: 'available', name: '报告工具', description: '报告交付', copies: 1 },
-      { skill: 'duplicate', source: 'plugin', status: 'ambiguous', name: '', description: '', copies: 2 }];
+    const h = harness(), data = inventoryFixture();
     h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : data)); await h.run('loadData()');
+    h.run('restoreSkillView({scope:"history"});renderSkills()');
     const before = JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())'));
     h.run('restoreSkillView({scope:"combined"});renderSkills()');
     const combined = JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())'));
@@ -1155,10 +1256,158 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     assert.equal(combined.rows.find(row => row.skill === 'archive').directoryState, 'not_found');
     assert.deepEqual(combined.summary, before.summary); assert.deepEqual(combined.trend, before.trend);
     h.run('restoreSkillView({scope:"inventory",observation:"currentUnread"});renderSkills()');
+    assert.equal(h.elements.get('#skillObservation').value, 'unobserved');
     assert.deepEqual(JSON.parse(h.run('JSON.stringify(skillAuditSnapshot().rows.map(row=>row.skill))')), ['duplicate', 'fresh-report']);
     assert.match(h.elements.get('#skillMetadataNote').textContent, /2026-10-01.*2026-09-28/);
     h.run('restoreSkillView({scope:"combined",category:"product"});renderSkills()');
     assert.equal(JSON.parse(h.run('JSON.stringify(skillAuditSnapshot().rows.length)')), 0);
+  });
+  await test('current Skill is the new and reset default, including definitions with no observed history', async () => {
+    const h = harness(), data = inventoryFixture();
+    data.skills.activity = []; data.skills.rows = []; data.skills.metadata = [];
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : data));
+    h.run('initialize()'); await flush();
+    assert.equal(h.elements.get('#skillScope').value, 'inventory');
+    assert.equal(h.skillScopes.find(button => button.dataset.skillScope === 'inventory').getAttribute('aria-pressed'), 'true');
+    const snapshot = () => JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())'));
+    assert.deepEqual(snapshot().rows.map(row => row.skill).sort(), ['alpha', 'duplicate', 'fresh-report']);
+    assert.deepEqual(snapshot().summary, { activeSkills: 0, readTurns: 0, mainTasks: 0, skillTurnRecords: 0 });
+    assert.match(h.elements.get('#skillRows').innerHTML, /fresh-report/);
+    h.skillScopes.find(button => button.dataset.skillScope === 'history').onclick();
+    assert.equal(h.elements.get('#skillScope').value, 'history'); assert.equal(snapshot().rows.length, 0);
+    h.elements.get('#skillReset').onclick();
+    assert.equal(h.elements.get('#skillScope').value, 'inventory'); assert.equal(snapshot().rows.length, 3);
+    assert.equal(h.run('buildSkillReport(D.skills, {start:skillView.start,end:skillView.end,search:"",source:"all",observation:"all",sort:"reads"}).rows.length'), 0,
+      'report callers without a scope retain the historical catalog contract');
+    const oldView = harness({ session: JSON.stringify({ skills: { scope: 'history' } }) });
+    oldView.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : data)); await oldView.run('loadData()');
+    assert.equal(oldView.elements.get('#skillScope').value, 'history', 'an explicit saved scope is preserved');
+  });
+  await test('compact filters keep collapsed selections visible, migrate unknown-source views and reset cleanly', async () => {
+    const h = harness({ session: JSON.stringify({ skills: { scope: 'history', observation: 'unknown', source: 'personal' } }) });
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : inventoryFixture()));
+    h.run('initialize()'); await flush();
+    assert.equal(h.elements.get('#skillSource').value, 'unknown'); assert.equal(h.elements.get('#skillObservation').value, 'all');
+    assert.deepEqual(JSON.parse(h.run('JSON.stringify(skillAuditSnapshot().rows.map(row=>row.skill))')), ['mystery']);
+    assert.equal(h.elements.get('#skillMoreFilters').open, false);
+    assert.match(h.elements.get('#skillActiveFilters').innerHTML, /来源：未知/);
+    assert.equal(h.elements.get('#skillActiveFilters').classList.contains('hidden'), false);
+    h.elements.get('#skillSource').value = 'personal'; h.elements.get('#skillSource').onchange();
+    h.elements.get('#skillCategory').value = 'analysis'; h.elements.get('#skillCategory').onchange();
+    h.elements.get('#skillObservation').value = 'active'; h.elements.get('#skillObservation').onchange();
+    assert.match(h.elements.get('#skillMoreCount').textContent, /3/);
+    for (const label of ['来源：个人', '用途：', '观察项：']) assert.ok(h.elements.get('#skillActiveFilters').innerHTML.includes(label));
+    h.elements.get('#skillMoreFilters').open = true; h.elements.get('#skillReset').onclick();
+    assert.equal(h.elements.get('#skillMoreFilters').open, false);
+    for (const id of ['#skillSource', '#skillCategory', '#skillObservation']) assert.equal(h.elements.get(id).value, 'all');
+    assert.equal(h.elements.get('#skillMoreCount').textContent, ''); assert.equal(h.elements.get('#skillActiveFilters').innerHTML, '');
+    assert.equal(h.elements.get('#skillActiveFilters').classList.contains('hidden'), true);
+  });
+  await test('older observation filters migrate to the compact choices without hiding their target candidates', async () => {
+    for (const [observation, scope, expectedObservation, expectedScope, expectedSort] of [
+      ['currentUnread', 'history', 'unobserved', 'inventory', 'reads'],
+      ['single', 'combined', 'active', 'combined', 'readsAsc'],
+      ['notFound', 'inventory', 'review', 'combined', 'reads'],
+      ['ambiguous', 'inventory', 'review', 'inventory', 'reads'],
+      ['duplicate', 'history', 'review', 'history', 'reads']
+    ]) {
+      const h = harness({ session: JSON.stringify({ skills: { observation, scope } }) });
+      h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : inventoryFixture()));
+      await h.run('loadData()');
+      assert.equal(h.elements.get('#skillObservation').value, expectedObservation, observation);
+      assert.equal(h.elements.get('#skillScope').value, expectedScope, observation);
+      assert.equal(h.elements.get('#skillSort').value, expectedSort, observation);
+      assert.ok(JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())')).rows.length > 0, observation + ' retains a useful candidate view');
+    }
+    const old = harness({ session: JSON.stringify({ skills: { observation: 'currentUnread', scope: 'inventory' } }) });
+    old.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : activityFixture()));
+    await old.run('loadData()');
+    assert.equal(old.elements.get('#skillScope').value, 'history'); assert.equal(old.elements.get('#skillObservation').value, 'all');
+    assert.equal(JSON.parse(old.run('JSON.stringify(skillAuditSnapshot())')).rows.length, 7, 'old snapshots cannot establish which definitions are current');
+  });
+  await test('needs-review groups each concrete reason while unobserved includes newly discovered definitions', async () => {
+    const h = harness(), data = inventoryFixture();
+    data.skills.inventory.push(
+      { skill: 'identical-copies', source: 'personal', status: 'available', name: '重复定义', description: '相同说明。', copies: 2 },
+      { skill: 'clashing-definition', source: 'personal', status: 'ambiguous', name: '', description: '', copies: 1 },
+      { skill: 'unknown-current', source: 'unknown', status: 'available', name: '待核来源', description: '本机说明。', copies: 1 },
+      { skill: 'no-description', source: 'personal', status: 'missing', name: '', description: '', copies: 1 });
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : data));
+    h.run('initialize()'); await flush();
+    h.run('restoreSkillView({scope:"combined",observation:"review"});renderSkills()');
+    const review = JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())'));
+    for (const [skill, reason] of [['alpha', '同名多处'], ['identical-copies', '当前定义 2 份'], ['clashing-definition', '说明冲突'],
+      ['unknown-current', '来源待确认'], ['archive', '当前未找到定义']]) {
+      const row = review.rows.find(row => row.skill === skill);
+      assert.ok(row, skill + ' appears in needs-review'); assert.ok(row.observations.some(text => text.includes(reason)), reason + ' remains visible in the row');
+    }
+    assert.equal(review.rows.some(row => row.skill === 'fresh-report' || row.skill === 'no-description'), false, 'absence of a readable description alone does not prove a missing definition');
+    h.run('restoreSkillView({scope:"combined",observation:"unobserved"});renderSkills()');
+    const unobserved = JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())'));
+    assert.ok(unobserved.rows.some(row => row.skill === 'fresh-report' && row.lastObservedDate === null));
+    assert.ok(unobserved.rows.some(row => row.skill === 'archive' && row.lastObservedDate !== null));
+    assert.ok(unobserved.rows.every(row => row.readTurns === 0));
+  });
+  await test('custom dates appear on demand and survive refresh while presets hide the date controls', async () => {
+    const h = harness(); let version = 'v1';
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: version } : inventoryFixture()));
+    h.run('initialize()'); await flush();
+    assert.equal(h.elements.get('#skillCustomDates').classList.contains('hidden'), true);
+    h.elements.get('#skillPreset').value = 'custom'; h.elements.get('#skillPreset').onchange();
+    assert.equal(h.elements.get('#skillCustomDates').classList.contains('hidden'), false);
+    h.elements.get('#skillStart').value = '2026-09-21'; h.elements.get('#skillEnd').value = '2026-09-23'; h.elements.get('#skillEnd').onchange();
+    version = 'v2'; await h.run('autoRefresh()');
+    assert.equal(h.elements.get('#skillCustomDates').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('#skillStart').value, '2026-09-21'); assert.equal(h.elements.get('#skillEnd').value, '2026-09-23');
+    h.elements.get('#skillPreset').value = 'days7'; h.elements.get('#skillPreset').onchange();
+    assert.equal(h.elements.get('#skillCustomDates').classList.contains('hidden'), true);
+  });
+  await test('table headers toggle sorting with matching accessibility, export and refreshed view state', async () => {
+    const h = harness(); let version = 'v1';
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: version } : inventoryFixture()));
+    h.run('initialize()'); await flush();
+    h.skillScopes.find(button => button.dataset.skillScope === 'combined').onclick();
+    const sortButton = column => h.skillSortButtons().find(button => button.dataset.skillSort === column);
+    const snapshot = () => JSON.parse(h.run('JSON.stringify(skillAuditSnapshot())'));
+    const rowIds = () => [...h.elements.get('#skillRows').innerHTML.matchAll(/class="skill-identity">([^<]+)</g)].map(match => match[1]);
+    for (const [column, orders] of [['name', ['name', 'nameDesc']], ['reads', ['reads', 'readsAsc']], ['tasks', ['tasks', 'tasksAsc']], ['recent', ['recent', 'recentAsc']]]) {
+      for (const [index, order] of orders.entries()) {
+        sortButton(column).onclick();
+        assert.equal(h.elements.get('#skillSort').value, order);
+        assert.equal(sortButton(column).header.getAttribute('aria-sort'), column === 'name' ? index ? 'descending' : 'ascending' : index ? 'ascending' : 'descending');
+        assert.deepEqual(rowIds(), snapshot().rows.map(row => row.skill), 'displayed order and exported order agree');
+        assert.equal(snapshot().filters.sort, order);
+        assert.equal(h.elements.get('#skillMobileSort').value, column);
+        const field = { name: 'skill', reads: 'readTurns', tasks: 'mainTasks', recent: 'lastObservedDate' }[column];
+        const values = snapshot().rows.map(row => row[field]).filter(value => value != null);
+        const ascending = column === 'name' ? index === 0 : index === 1;
+        assert.match(h.elements.get('#skillSortDirection').textContent, ascending ? /升序/ : /降序/);
+        assert.equal(h.elements.get('#skillSortDirection').getAttribute('aria-label'), ascending ? '切换为降序' : '切换为升序');
+        assert.ok(values.every((value, at) => !at || (typeof value === 'number' ? value - values[at - 1] : value.localeCompare(values[at - 1])) * (ascending ? 1 : -1) >= 0),
+          order + ' actually orders the exported values in the announced direction');
+        if (column === 'recent') {
+          const firstUndated = snapshot().rows.findIndex(row => row.lastObservedDate === null);
+          assert.ok(firstUndated < 0 || snapshot().rows.slice(firstUndated).every(row => row.lastObservedDate === null), 'unobserved definitions stay after dated observations in either direction');
+        }
+      }
+    }
+    const before = snapshot(); version = 'v2'; await h.run('autoRefresh()');
+    assert.equal(h.elements.get('#skillScope').value, 'combined'); assert.equal(h.elements.get('#skillSort').value, 'recentAsc');
+    assert.equal(sortButton('recent').header.getAttribute('aria-sort'), 'ascending');
+    assert.deepEqual(snapshot().rows, before.rows);
+    h.elements.get('#skillSort').value = 'nameDesc'; h.elements.get('#skillSort').onchange();
+    assert.equal(sortButton('name').header.getAttribute('aria-sort'), 'descending', 'legacy sort onchange remains compatible');
+    assert.equal(h.elements.get('#skillMobileSort').value, 'name');
+    h.elements.get('#skillMobileSort').value = 'tasks'; h.elements.get('#skillMobileSort').onchange();
+    assert.equal(h.elements.get('#skillSort').value, 'tasks');
+    assert.equal(sortButton('tasks').header.getAttribute('aria-sort'), 'descending');
+    h.elements.get('#skillSortDirection').onclick();
+    assert.equal(h.elements.get('#skillSort').value, 'tasksAsc');
+    assert.equal(sortButton('tasks').header.getAttribute('aria-sort'), 'ascending');
+    assert.deepEqual(rowIds(), snapshot().rows.map(row => row.skill));
+    h.elements.get('#skillMobileSort').value = 'name'; h.elements.get('#skillMobileSort').onchange();
+    assert.equal(h.elements.get('#skillSort').value, 'name', 'name selection starts in ascending order');
+    h.elements.get('#skillSortDirection').onclick(); assert.equal(h.elements.get('#skillSort').value, 'nameDesc');
   });
   await test('saved combinations revalidate and task text stays outside local storage', async () => {
     const h = harness(), data = activityFixture();
@@ -1200,6 +1449,144 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     data.skills.inventory[0].copies = 0; version = 'v3';
     await assert.rejects(h.run('loadData()'), /Skill 说明读取数据格式无效/);
     assert.equal(h.run('lastUpdated'), prior);
+  });
+  await test('mechanism actions deduplicate across dates and union main tasks and turns across categories', async () => {
+    const h = harness();
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'mechanism-v1' } : mechanismFixture()));
+    await h.run('loadData()');
+    const report = JSON.parse(h.run('JSON.stringify(buildMechanismReport(D.mechanisms, mechanismView))'));
+    assert.deepEqual(report.summary, { observedTurns: 4, mainTasks: 2 });
+    assert.equal(report.rows.length, 6); assert.equal(report.rows.reduce((sum, row) => sum + row.mainTasks, 0), 6);
+    assert.deepEqual(report.rows[0], { mechanism: 'checkpoint_read', label: '长任务状态读取', observedTurns: 1, mainTasks: 1, lastObservedDate: '2026-10-21' });
+    assert.equal(h.elements.get('#mechanismStart').value, '2026-09-26');
+    assert.equal(h.elements.get('#mechanismEnd').value, '2026-10-25');
+    assert.match(h.elements.get('#mechanismRange').textContent, /2026-10-25（Asia\/Shanghai）/);
+    const rows = h.elements.get('#mechanismRows').innerHTML;
+    assert.equal((rows.match(/<tr /g) || []).length, 6);
+    for (const label of ['长任务状态读取', '长任务状态更新', '关键事件读取', '关键事件更新', '代理派发请求', '工作区校验请求']) assert.ok(rows.includes(label));
+    assert.match(html, /统计可识别动作，不代表执行成功或机制有效/);
+    assert.match(html, /仅主任务；旧精简历史可能没有覆盖/);
+    assert.match(h.elements.get('#mechanismCards').innerHTML, /跨动作类别取并集/);
+    assert.doesNotMatch(rows, /C:\\|SourceRoot|"task"|"turn"/);
+  });
+  await test('mechanism date presets use their own snapshot and custom windows keep inclusive cross-day identity', () => {
+    const h = harness(); h.data(mechanismFixture());
+    const range = preset => JSON.parse(h.run('JSON.stringify(mechanismDateRange(synthetic.mechanisms, {preset:' + JSON.stringify(preset) + '}))'));
+    assert.deepEqual(range('today'), { start: '2026-10-25', end: '2026-10-25' });
+    assert.deepEqual(range('days7'), { start: '2026-10-19', end: '2026-10-25' });
+    assert.deepEqual(range('days30'), { start: '2026-09-26', end: '2026-10-25' });
+    assert.deepEqual(range('month'), { start: '2026-10-01', end: '2026-10-25' });
+    assert.deepEqual(range('all'), { start: '2026-09-25', end: '2026-10-25' });
+    const report = (start, end) => JSON.parse(h.run('JSON.stringify(buildMechanismReport(synthetic.mechanisms,' + JSON.stringify({ start, end }) + '))'));
+    assert.equal(report('2026-10-20', '2026-10-21').rows[0].observedTurns, 1);
+    assert.equal(report('2026-10-20', '2026-10-20').rows[0].lastObservedDate, '2026-10-20');
+    assert.deepEqual(report('2026-10-21', '2026-10-21').summary, { observedTurns: 1, mainTasks: 1 });
+    assert.deepEqual(report('2026-09-25', '2026-10-25').summary, { observedTurns: 5, mainTasks: 3 });
+    assert.equal(report('2026-09-25', '2026-10-25').rows[0].observedTurns, 2);
+  });
+  await test('mechanism filters persist independently through page changes, reload and reset', async () => {
+    const saved = { start: '2026-08-01', end: '2026-08-31', rangePreset: 'custom', model: 'a', effort: 'high', metric: 'cached', page: 'mechanism',
+      skills: { preset: 'days7', search: 'alpha' }, mechanisms: { preset: 'custom', start: '2026-10-20', end: '2026-10-21' } };
+    const h = harness({ session: JSON.stringify(saved) });
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : mechanismFixture()));
+    h.run('initialize()'); await flush();
+    assert.equal(h.elements.get('#mechanism').classList.contains('hidden'), false);
+    assert.equal(h.elements.get('#usageFilters').classList.contains('hidden'), true);
+    assert.equal(h.elements.get('#skill').classList.contains('hidden'), true);
+    const tokenView = ['#start', '#end', '#model', '#effort', '#metric'].map(id => h.elements.get(id).value);
+    const skillViewBefore = h.run('JSON.stringify(skillView)');
+    h.elements.get('#mechanismPreset').value = 'days7'; h.elements.get('#mechanismPreset').onchange();
+    h.tabs.find(tab => tab.dataset.page === 'skill').onclick(); h.tabs.find(tab => tab.dataset.page === 'mechanism').onclick();
+    assert.deepEqual(['#start', '#end', '#model', '#effort', '#metric'].map(id => h.elements.get(id).value), tokenView);
+    assert.equal(h.run('JSON.stringify(skillView)'), skillViewBefore);
+    const next = harness({ session: h.run('window.sessionStorage.getItem(VIEW_KEY)') });
+    next.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : mechanismFixture()));
+    next.run('initialize()'); await flush();
+    assert.equal(next.elements.get('#mechanismPreset').value, 'days7');
+    assert.equal(next.tabs.find(tab => tab.dataset.page === 'mechanism').getAttribute('aria-selected'), 'true');
+    next.elements.get('#mechanismReset').onclick();
+    assert.equal(next.elements.get('#mechanismPreset').value, 'days30');
+    assert.equal(next.elements.get('#mechanismStart').value, '2026-09-26');
+    assert.deepEqual(['#start', '#end', '#model', '#effort', '#metric'].map(id => next.elements.get(id).value), tokenView);
+    assert.equal(next.run('JSON.stringify(skillView)'), skillViewBefore);
+    next.elements.get('#mechanismStart').value = '2026-10-22'; next.elements.get('#mechanismStart').onchange();
+    assert.equal(next.elements.get('#mechanismPreset').value, 'custom');
+    const blocked = harness({ storageThrows: true });
+    blocked.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : mechanismFixture()));
+    blocked.run('initialize()'); await flush();
+    blocked.elements.get('#mechanismPreset').value = 'days7'; blocked.elements.get('#mechanismPreset').onchange();
+    blocked.run('restoreView()'); assert.equal(blocked.elements.get('#mechanismPreset').value, 'days7');
+  });
+  await test('mechanism presets advance with refresh while custom dates and the selected page stay fixed', async () => {
+    const h = harness({ session: JSON.stringify({ page: 'mechanism', mechanisms: { preset: 'days7' } }) });
+    let data = mechanismFixture(), version = 'v1';
+    h.api(url => {
+      if (url === '/api/refresh') { data.mechanisms.asOf = '2026-10-28'; version = 'v4'; return reply({}); }
+      return reply(url.startsWith('/api/status') ? { status: 'ready', updated: version } : data);
+    });
+    h.run('initialize()'); await flush();
+    data = mechanismFixture(); data.mechanisms.asOf = '2026-10-26'; version = 'v2'; await h.run('autoRefresh()');
+    assert.equal(h.elements.get('#mechanismStart').value, '2026-10-20'); assert.equal(h.elements.get('#mechanismEnd').value, '2026-10-26');
+    h.elements.get('#mechanismStart').value = '2026-10-20'; h.elements.get('#mechanismEnd').value = '2026-10-21';
+    h.elements.get('#mechanismEnd').onchange();
+    data = mechanismFixture(); data.mechanisms.asOf = '2026-10-27'; version = 'v3'; await h.run('autoRefresh()');
+    assert.equal(h.elements.get('#mechanismPreset').value, 'custom'); assert.equal(h.elements.get('#mechanismEnd').value, '2026-10-21');
+    h.elements.get('#mechanismPreset').value = 'days7'; h.elements.get('#mechanismPreset').onchange(); await h.run('manualRefresh()');
+    assert.equal(h.elements.get('#mechanismEnd').value, '2026-10-28'); assert.equal(h.elements.get('#mechanismStart').value, '2026-10-22');
+    assert.equal(h.elements.get('#mechanism').classList.contains('hidden'), false);
+    assert.equal(h.run('JSON.parse(window.sessionStorage.getItem(VIEW_KEY)).page'), 'mechanism');
+  });
+  await test('missing mechanism snapshots stay unavailable and empty observations retain six explicitly inconclusive rows', async () => {
+    const h = harness({ session: JSON.stringify({ page: 'mechanism' }) }); let data = fixture(), version = 'old';
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: version } : data)); await h.run('loadData()');
+    assert.match(h.elements.get('#mechanismEmpty').textContent, /当前快照未提供，刷新后可见/);
+    assert.equal(h.elements.get('#mechanismPreset').disabled, true); assert.equal(h.elements.get('#mechanismCards').classList.contains('hidden'), true);
+    assert.equal(h.elements.get('#mechanismRows').innerHTML, '');
+    data = mechanismFixture(); data.mechanisms.activity = []; version = 'empty'; await h.run('loadData()');
+    assert.match(h.elements.get('#mechanismEmpty').textContent, /未观测，不代表未使用/);
+    assert.equal(h.elements.get('#mechanismPreset').disabled, false); assert.equal(h.elements.get('#mechanismTable').classList.contains('hidden'), false);
+    assert.equal((h.elements.get('#mechanismRows').innerHTML.match(/<tr /g) || []).length, 6);
+    assert.deepEqual(JSON.parse(h.run('JSON.stringify(buildMechanismReport(D.mechanisms, mechanismView).summary)')), { observedTurns: 0, mainTasks: 0 });
+    data = fixture(); version = 'old-again'; await h.run('loadData()');
+    assert.equal(h.elements.get('#mechanismCards').innerHTML, ''); assert.equal(h.elements.get('#mechanismRows').innerHTML, '');
+  });
+  await test('invalid mechanism date selections show errors instead of zero activity', async () => {
+    const h = harness(); h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : mechanismFixture()));
+    h.run('initialize()'); await flush();
+    h.elements.get('#mechanismStart').value = '2026-10-26'; h.elements.get('#mechanismStart').onchange();
+    assert.match(h.elements.get('#mechanismEmpty').textContent, /开始日期晚于/);
+    assert.equal(h.elements.get('#mechanismCards').classList.contains('hidden'), true); assert.equal(h.elements.get('#mechanismTable').classList.contains('hidden'), true);
+    h.elements.get('#mechanismStart').value = '2026-10-20'; h.elements.get('#mechanismEnd').value = '2026-10-26'; h.elements.get('#mechanismEnd').onchange();
+    assert.match(h.elements.get('#mechanismEmpty').textContent, /不能晚于快照截至日/);
+    h.elements.get('#mechanismStart').value = ''; h.elements.get('#mechanismStart').onchange();
+    assert.match(h.elements.get('#mechanismEmpty').textContent, /完整、有效/); assert.equal(h.elements.get('#mechanismRows').innerHTML, '');
+  });
+  await test('mechanism contract rejects malformed values, unexpected source text and exact duplicate rows', async () => {
+    const h = harness();
+    const mutations = [
+      data => { data.mechanisms = null; }, data => { data.mechanisms.schema = 2; },
+      data => { data.mechanisms.metric = 'other'; }, data => { data.mechanisms.timeZone = 'UTC'; },
+      data => { data.mechanisms.scope = 'all_sessions'; }, data => { data.mechanisms.coverage = 'all_logs'; },
+      data => { data.mechanisms.asOf = '2026-02-29'; }, data => { data.mechanisms.activity = {}; },
+      data => { data.mechanisms.activity[0].date = '2026-02-29'; }, data => { data.mechanisms.activity[0].date = '2026-10-26'; },
+      data => { data.mechanisms.activity[0].mechanism = 'compaction'; }, data => { data.mechanisms.activity[0].mechanism = ['checkpoint_read']; },
+      data => { data.mechanisms.activity[0].path = 'C:/Users/private/work-CURRENT.md'; },
+      data => { data.mechanisms.command = 'Get-Content private-CURRENT.md'; },
+      data => { delete data.mechanisms.activity[0].turn; },
+      data => { data.mechanisms.activity.push({ ...data.mechanisms.activity[0] }); }
+    ];
+    for (const field of ['task', 'turn']) for (const value of [0, -1, 1.5, '1', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      mutations.push(data => { data.mechanisms.activity[0][field] = value; });
+    }
+    for (const mutate of mutations) { const data = mechanismFixture(); mutate(data); h.data(data); assert.throws(() => h.run('validateData(synthetic)'), /机制使用数据格式无效/); }
+    h.data(mechanismFixture()); assert.doesNotThrow(() => h.run('validateData(synthetic)'));
+    let data = mechanismFixture(), version = 'v1';
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: version } : data)); await h.run('loadData()');
+    h.run('selectPage("mechanism"); saveView()'); const prior = h.elements.get('#mechanismRows').innerHTML, priorView = h.run('JSON.stringify(viewMemory)');
+    data = mechanismFixture(); data.mechanisms.activity[0].turn = 'C:/private/command'; version = 'bad';
+    await assert.rejects(h.run('loadData()'), /机制使用数据格式无效/);
+    assert.equal(h.run('lastUpdated'), 'v1'); assert.equal(h.elements.get('#mechanismRows').innerHTML, prior);
+    assert.equal(h.run('JSON.stringify(viewMemory)'), priorView); assert.doesNotMatch(h.elements.get('#state').textContent, /C:\/private/);
   });
   console.log(`Frontend behavior checks passed: ${count}. Browser layout acceptance remains separate.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

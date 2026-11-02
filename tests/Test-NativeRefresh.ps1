@@ -6,11 +6,12 @@ param(
   [string]$Generator = '',
   [string]$ExpectedBaselineSha256 = '',
   [string]$ExpectedGeneratorSha256 = '',
-  [string]$TestOutputRoot = ''
+  [string]$TestOutputRoot = '',
+  [switch]$KeepArtifacts
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Generator) { $Generator = Join-Path $PSScriptRoot '..\refresh-ai-usage-dashboard.ps1' }
-if (-not $TestOutputRoot) { $TestOutputRoot = Join-Path $PSScriptRoot 'service-fixtures\native-refresh' }
+if (-not $TestOutputRoot) { $TestOutputRoot = Join-Path ([IO.Path]::GetTempPath()) 'aud-native' }
 $baselinePath = (Resolve-Path -LiteralPath $BaselineGenerator).Path
 $generatorPath = (Resolve-Path -LiteralPath $Generator).Path
 if ([StringComparer]::OrdinalIgnoreCase.Equals($baselinePath, $generatorPath)) { throw 'The baseline must be a separate frozen generator.' }
@@ -32,6 +33,41 @@ $mutex = 'Local\NativeRefreshTest_' + [Guid]::NewGuid().ToString('N')
 function Check([string]$Name, $Actual, $Expected) {
   if ($Actual -cne $Expected) { throw "$Name expected [$Expected], got [$Actual]" }
   $script:checks++
+}
+function Remove-OwnedRunDirectory([string]$Path, [string]$OutputRoot) {
+  function To-ExtendedPath([string]$Value) {
+    if ($Value.StartsWith('\\?\')) { return $Value }
+    if ($Value.Length -lt 240) { return $Value }
+    if ($Value.StartsWith('\\')) { return ('\\?\UNC\' + $Value.Substring(2)) }
+    return ('\\?\' + $Value)
+  }
+  function From-ExtendedPath([string]$Value) {
+    if ($Value.StartsWith('\\?\UNC\')) { return ('\\' + $Value.Substring(8)) }
+    if ($Value.StartsWith('\\?\')) { return $Value.Substring(4) }
+    return $Value
+  }
+  $root = [IO.Path]::GetFullPath($Path)
+  $base = [IO.Path]::GetFullPath($OutputRoot).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+  if (-not $root.StartsWith($base, [StringComparison]::OrdinalIgnoreCase) -or $root.TrimEnd([IO.Path]::DirectorySeparatorChar).Equals($base.TrimEnd([IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to clean a path outside this TestOutputRoot run.' }
+  $rootItem = Get-Item -LiteralPath (To-ExtendedPath $root) -Force
+  if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Refusing to clean a run root that is a link.' }
+  $pending = [Collections.Generic.Stack[object]]::new()
+  $pending.Push([pscustomobject]@{ path = $root; finish = $false })
+  while ($pending.Count -gt 0) {
+    $entry = $pending.Pop()
+    $directory = [string]$entry.path
+    if ($entry.finish) { [IO.Directory]::Delete((To-ExtendedPath $directory), $false); continue }
+    $pending.Push([pscustomobject]@{ path = $directory; finish = $true })
+    foreach ($item in @(Get-ChildItem -LiteralPath (To-ExtendedPath $directory) -Force)) {
+      $itemPath = [IO.Path]::GetFullPath((From-ExtendedPath $item.FullName))
+      $deletePath = To-ExtendedPath $itemPath
+      if (-not $itemPath.StartsWith(($root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to clean an item outside this run.' }
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($item.PSIsContainer) { [IO.Directory]::Delete($deletePath, $false) } else { [IO.File]::Delete($deletePath) }
+      } elseif ($item.PSIsContainer) { $pending.Push([pscustomobject]@{ path = $itemPath; finish = $false }) }
+      else { [IO.File]::Delete($deletePath) }
+    }
+  }
 }
 function Test-PathBound([string]$Path) {
   $resolved = [IO.Path]::GetFullPath($Path)
@@ -102,11 +138,13 @@ function Canonical($Value, [bool]$PreserveOrder = $false) {
   }
   throw ('Unsupported core data type: ' + $Value.GetType().FullName)
 }
-function Core([string]$Output) {
+function Core([string]$Output, [switch]$SkipNewMechanisms) {
   $data = Read-Json (Join-Path $Output 'codex-usage-dashboard-data.json')
   $core = [ordered]@{}
   foreach ($property in $data.PSObject.Properties) {
-    if ($property.Name -notin @('generated', 'refresh')) { $core[$property.Name] = $property.Value }
+    if ($property.Name -in @('generated', 'refresh')) { continue }
+    if ($SkipNewMechanisms -and $property.Name -eq 'mechanisms') { continue }
+    $core[$property.Name] = $property.Value
   }
   Canonical $core
 }
@@ -124,7 +162,7 @@ function Invoke-One([string]$Name, [string]$Path, [string]$Hash, [string]$Source
   if ($code -ne 0) { throw ("$Name generator failed: " + ($messages -join [Environment]::NewLine)) }
   Check "$Name generator exit" $code 0
 }
-function Compare-Extraction($Case, [string]$Name) {
+function Compare-Extraction($Case, [string]$Name, [switch]$SkipNewMechanisms) {
   $beforeManifest = Read-Json (Join-Path $Case.baseline '.codex-usage-dashboard-cache\manifest.json')
   $afterManifest = Read-Json (Join-Path $Case.candidate '.codex-usage-dashboard-cache\manifest.json')
   Check "$Name same current source file count" @($afterManifest.files).Count @($beforeManifest.files).Count
@@ -133,7 +171,11 @@ function Compare-Extraction($Case, [string]$Name) {
     Check "$Name same source path hash" $other.Count 1
     $before = Read-Json (Join-Path $Case.baseline ('.codex-usage-dashboard-cache\' + $entry.key + '.json'))
     $after = Read-Json (Join-Path $Case.candidate ('.codex-usage-dashboard-cache\' + $entry.key + '.json'))
-    Check "$Name preserves event fields, physical line numbers, and source order" (Canonical @($after.events) $true) (Canonical @($before.events) $true)
+    $comparable = @($after.events)
+    if ($SkipNewMechanisms) {
+      $comparable = @($comparable | Where-Object { $_.k -notin 'mechanism_action', 'mechanism_exclusion' })
+    }
+    Check "$Name preserves existing event fields, physical line numbers, and source order" (Canonical $comparable $true) (Canonical @($before.events) $true)
   }
 }
 function Pair([string]$Name, $Case, [string]$Culture = '', [switch]$CompareEvents) {
@@ -142,12 +184,16 @@ function Pair([string]$Name, $Case, [string]$Culture = '', [switch]$CompareEvent
   })
   Invoke-One ($Name + '-baseline') $script:baselinePath $script:baselineHash $Case.source $Case.baseline $Culture
   Invoke-One ($Name + '-candidate') $script:generatorPath $script:generatorHash $Case.source $Case.candidate $Culture
-  $before = Core $Case.baseline
-  $after = Core $Case.candidate
+  # A frozen v7 baseline predates this field. Compare all existing statistics;
+  # Test-Mechanisms independently verifies the new request-observation contract.
+  $baselineData = Read-Json (Join-Path $Case.baseline 'codex-usage-dashboard-data.json')
+  $skipNewMechanisms = $null -eq $baselineData.PSObject.Properties['mechanisms']
+  $before = Core $Case.baseline -SkipNewMechanisms:$skipNewMechanisms
+  $after = Core $Case.candidate -SkipNewMechanisms:$skipNewMechanisms
   Write-Text (Join-Path $script:runRoot ($Name + '.baseline-core.json')) $before
   Write-Text (Join-Path $script:runRoot ($Name + '.candidate-core.json')) $after
   Check "$Name normalized complete core data (see saved core JSON on failure)" ($after -ceq $before) $true
-  if ($CompareEvents) { Compare-Extraction $Case $Name }
+  if ($CompareEvents) { Compare-Extraction $Case $Name -SkipNewMechanisms:$skipNewMechanisms }
   foreach ($item in $sourceHashes) { Check "$Name original synthetic log unchanged" (Get-FileHash -LiteralPath $item.path -Algorithm SHA256).Hash $item.hash }
   $script:scenarios.Add([ordered]@{ name = $Name; passed = $true; culture = $Culture })
 }
@@ -157,7 +203,7 @@ function Patch-Cache($Case, [string[]]$Events) {
     Check 'cache mutation targets one synthetic file' @($manifest.files).Count 1
     $path = Join-Path $output ('.codex-usage-dashboard-cache\' + $manifest.files[0].key + '.json')
     $cache = Read-Json $path
-    $text = '{"version":7,"parser":' + (Json $cache.parser) + ',"source":' + (Json $cache.source) + ',"events":[' + ($Events -join ',') + ']}'
+    $text = '{"version":' + (Json $cache.version) + ',"parser":' + (Json $cache.parser) + ',"source":' + (Json $cache.source) + ',"events":[' + ($Events -join ',') + ']}'
     Write-Text $path $text
   }
 }
@@ -301,8 +347,14 @@ try {
   Check 'candidate remains fixed at completion' (Get-FileHash -LiteralPath $generatorPath -Algorithm SHA256).Hash $generatorHash
 } catch { $failure = $_ }
 
-$result = [ordered]@{ passed = ($null -eq $failure); assertions = $checks; scenarios = $scenarios.Count; engine = $PSVersionTable.PSVersion.ToString(); baselineSha256 = $baselineHash; generatorSha256 = $generatorHash; runRoot = $runRoot; cases = @($scenarios) }
+$runResultPath = Join-Path $runRoot 'result.json'
+$summaryPath = if ($failure -or $KeepArtifacts) { $runResultPath } else { Join-Path $base 'latest-result.json' }
+$result = [ordered]@{ passed = ($null -eq $failure); assertions = $checks; scenarios = $scenarios.Count; engine = $PSVersionTable.PSVersion.ToString(); baselineSha256 = $baselineHash; generatorSha256 = $generatorHash; runRoot = $runRoot; summaryPath = $summaryPath; cases = @($scenarios) }
 if ($failure) { $result.failure = [string]$failure }
-Write-Text (Join-Path $runRoot 'result.json') (Json $result)
+Write-Text $runResultPath (Json $result)
+if ($null -eq $failure -and -not $KeepArtifacts) {
+  Copy-Item -LiteralPath $runResultPath -Destination $summaryPath
+  Remove-OwnedRunDirectory $runRoot $base
+}
 $result | ConvertTo-Json -Depth 6 -Compress
 if ($failure) { throw $failure }

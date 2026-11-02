@@ -1,10 +1,11 @@
-# Synthetic integration counterexamples for request usage missing token_count.
+﻿# Synthetic integration counterexamples for request usage missing token_count.
 # Never reads the real Codex home or writes its logs or production dashboard.
 [CmdletBinding()]
 param(
   [string]$Generator = '',
   [string]$ExpectedGeneratorSha256 = '',
-  [string]$TestOutputRoot = (Join-Path $PSScriptRoot 'service-fixtures\token-fallback')
+  [string]$TestOutputRoot = (Join-Path ([IO.Path]::GetTempPath()) 'aud-token'),
+  [switch]$KeepArtifacts
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Generator) { $Generator = Join-Path $PSScriptRoot '..\refresh-ai-usage-dashboard.ps1' }
@@ -27,6 +28,41 @@ $archives = Join-Path $source 'archived_sessions'
 New-Item -ItemType Directory -Path $sessions, $archives, $output -Force | Out-Null
 $checks = 0
 $scenarios = 0
+function Remove-OwnedRunDirectory([string]$Path, [string]$OutputRoot) {
+  function To-ExtendedPath([string]$Value) {
+    if ($Value.StartsWith('\\?\')) { return $Value }
+    if ($Value.Length -lt 240) { return $Value }
+    if ($Value.StartsWith('\\')) { return ('\\?\UNC\' + $Value.Substring(2)) }
+    return ('\\?\' + $Value)
+  }
+  function From-ExtendedPath([string]$Value) {
+    if ($Value.StartsWith('\\?\UNC\')) { return ('\\' + $Value.Substring(8)) }
+    if ($Value.StartsWith('\\?\')) { return $Value.Substring(4) }
+    return $Value
+  }
+  $root = [IO.Path]::GetFullPath($Path)
+  $base = [IO.Path]::GetFullPath($OutputRoot).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+  if (-not $root.StartsWith($base, [StringComparison]::OrdinalIgnoreCase) -or $root.TrimEnd([IO.Path]::DirectorySeparatorChar).Equals($base.TrimEnd([IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to clean a path outside this TestOutputRoot run.' }
+  $rootItem = Get-Item -LiteralPath (To-ExtendedPath $root) -Force
+  if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Refusing to clean a run root that is a link.' }
+  $pending = [Collections.Generic.Stack[object]]::new()
+  $pending.Push([pscustomobject]@{ path = $root; finish = $false })
+  while ($pending.Count -gt 0) {
+    $entry = $pending.Pop()
+    $directory = [string]$entry.path
+    if ($entry.finish) { [IO.Directory]::Delete((To-ExtendedPath $directory), $false); continue }
+    $pending.Push([pscustomobject]@{ path = $directory; finish = $true })
+    foreach ($item in @(Get-ChildItem -LiteralPath (To-ExtendedPath $directory) -Force)) {
+      $itemPath = [IO.Path]::GetFullPath((From-ExtendedPath $item.FullName))
+      $deletePath = To-ExtendedPath $itemPath
+      if (-not $itemPath.StartsWith(($root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to clean an item outside this run.' }
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($item.PSIsContainer) { [IO.Directory]::Delete($deletePath, $false) } else { [IO.File]::Delete($deletePath) }
+      } elseif ($item.PSIsContainer) { $pending.Push([pscustomobject]@{ path = $itemPath; finish = $false }) }
+      else { [IO.File]::Delete($deletePath) }
+    }
+  }
+}
 function Check([string]$Name, $Actual, $Expected) {
   $equal = if ($null -eq $Expected) { $null -eq $Actual } else { $Actual -eq $Expected }
   if (-not $equal) { throw "$Name expected [$Expected], got [$Actual]" }
@@ -214,7 +250,7 @@ function Run([string]$Scenario, [int]$Reused, [int]$Reparsed) {
   Check "$Scenario source file count" $data.refresh.files 13
   Check "$Scenario cache reused" $data.refresh.reused $Reused
   Check "$Scenario source reparsed" $data.refresh.reparsed $Reparsed
-  Check "$Scenario cache version" (Read-Json $manifestPath).version 7
+  Check "$Scenario cache version" (Read-Json $manifestPath).version 8
   Check "$Scenario supplemental request count" $data.refresh.supplementalTokenRequests 8
   Check "$Scenario only uncovered consumption is supplemental" $data.refresh.supplementalTokens 971
   foreach ($field in @('input', 'cached', 'fresh', 'output', 'reasoning', 'total')) {
@@ -441,10 +477,16 @@ Run-Boundary 'anonymous-legacy-before-reset' @(
 ) 0 1
 
 Check 'generator unchanged at completion' (Get-FileHash -LiteralPath $generatorPath -Algorithm SHA256).Hash $generatorHash
+$runResultPath = Join-Path $runRoot 'result.json'
+$summaryPath = if ($KeepArtifacts) { $runResultPath } else { Join-Path $outputBase 'latest-result.json' }
 $result = [pscustomobject]@{
   passed = $true; assertions = $checks; scenarios = $scenarios
-  engine = $PSVersionTable.PSVersion.ToString(); generatorSha256 = $generatorHash
+  engine = $PSVersionTable.PSVersion.ToString(); generatorSha256 = $generatorHash; summaryPath = $summaryPath
   syntheticTotal = 1256; sourceFiles = 13; boundarySourceFiles = $boundaryCaseCount; runRoot = $runRoot
 }
-Write-Json (Join-Path $runRoot 'result.json') $result
+Write-Json $runResultPath $result
+if (-not $KeepArtifacts) {
+  Copy-Item -LiteralPath $runResultPath -Destination $summaryPath
+  Remove-OwnedRunDirectory $runRoot $outputBase
+}
 $result | ConvertTo-Json -Compress

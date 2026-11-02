@@ -113,8 +113,36 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .skill-method p { margin-bottom: 0; }
 .skill-filters { margin-top: 14px; align-items: end; }
 .skill-search { flex: 1 1 210px; }
+.skill-view-switch { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 11px; background: #f1f5fc; }
+.skill-view-switch .btn { border-color: transparent; background: transparent; padding: 7px 11px; min-height: 33px; }
+.skill-view-switch .btn[aria-pressed=true] { background: #fff; color: var(--blue); border-color: #ccd7e8; box-shadow: 0 2px 6px #7891b016; }
+.skill-custom-dates { display: flex; flex-wrap: wrap; gap: 10px; }
+.skill-more-filters { position: relative; }
+.skill-more-filters > summary { cursor: pointer; min-height: 39px; padding: 10px 12px; border: 1px solid #ccd7e8; border-radius: 9px; color: #33436c; font-size: 12px; font-weight: 700; }
+.skill-more-filters > summary:focus-visible { outline: 3px solid var(--sky); outline-offset: 2px; }
+.skill-more-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding: 14px; position: absolute; right: 0; top: calc(100% + 8px); z-index: 8; width: 530px; max-width: calc(100vw - 60px); background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 30px #24345224; }
+.skill-more-controls .control { flex: 1 1 145px; }
+.skill-more-controls .control input, .skill-more-controls .control select { min-width: 0; width: 100%; }
+.skill-more-controls .skill-mobile-sort { display: none; flex: 1 1 100%; gap: 8px; align-items: end; }
+.skill-active-filters { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.skill-filter-tag { padding: 4px 8px; background: #edf4ff; border-radius: 6px; color: #345989; }
+.skill-sort-button { border: 0; padding: 0; background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; text-align: inherit; }
+.skill-sort-button span { margin-left: 4px; color: #8a98af; }
+.skill-table th[aria-sort=ascending] .skill-sort-button, .skill-table th[aria-sort=descending] .skill-sort-button { color: var(--blue); }
 .skill-filter-message { flex-basis: 100%; margin: 0; }
 .skill-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mechanism-panel { margin-top: 14px; }
+.mechanism-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.mechanism-table-wrap { width: 100%; }
+.mechanism-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.mechanism-table caption { text-align: left; color: var(--muted); font-size: 12px; line-height: 1.6; margin-bottom: 10px; }
+.mechanism-table th, .mechanism-table td { padding: 13px 9px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.mechanism-table th { text-align: left; }
+.mechanism-table thead { color: var(--muted); font-size: 12px; }
+.mechanism-table th:first-child { width: 34%; }
+.mechanism-count, .mechanism-date { font-variant-numeric: tabular-nums; }
+.mechanism-count { text-align: right; font-weight: 650; }
+.mechanism-date { text-align: right; font-size: 12px; }
 .skill-trend-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .skill-trend-heading h2 { margin-bottom: 0; }
 .skill-chart-frame { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; margin-top: 28px; }
@@ -211,6 +239,12 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
   .dist { gap: 4px; }
   .bucket span { font-size: 10px; }
   .skill-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .skill-view-switch { flex-basis: 100%; }
+  .skill-view-switch .btn { flex: 1 1 auto; }
+  .skill-custom-dates { flex: 1 1 100%; }
+  .skill-more-filters { flex: 1 1 140px; }
+  .skill-more-controls { left: 0; right: auto; width: 310px; max-width: calc(100vw - 60px); }
+  .skill-more-controls .skill-mobile-sort { display: flex; }
   .skill-chart-frame { grid-template-columns: 30px minmax(0, 1fr); gap: 6px; }
   .skill-date-axis { margin-left: 36px; }
   .skill-bar-value { display: none; }
@@ -228,4 +262,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
   .skill-count::before { content: attr(data-label); display: block; margin-bottom: 5px; color: var(--muted); font-size: 11px; font-weight: 400; }
   .skill-date { text-align: left; grid-column: 1 / -1; }
   .skill-date::before { content: '最近观测：'; color: var(--muted); }
+  .mechanism-table, .mechanism-table tbody { display: block; width: 100%; }
+  .mechanism-table caption { display: block; }
+  .mechanism-table thead { display: none; }
+  .mechanism-table tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 14px 0; border-top: 1px solid var(--line); }
+  .mechanism-table th, .mechanism-table td { min-width: 0; width: auto; padding: 0; border-bottom: 0; }
+  .mechanism-table th:first-child, .mechanism-date { grid-column: 1 / -1; width: auto; }
+  .mechanism-count { text-align: left; padding: 8px !important; border-radius: 8px; background: #f4f7fc; }
+  .mechanism-count::before { content: attr(data-label); display: block; margin-bottom: 5px; color: var(--muted); font-size: 11px; font-weight: 400; }
+  .mechanism-date { text-align: left; }
+  .mechanism-date::before { content: '最近观测：'; color: var(--muted); }
 }

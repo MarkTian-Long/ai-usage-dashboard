@@ -4,7 +4,8 @@
 param(
   [string]$Generator,
   [string]$ExpectedGeneratorSha256,
-  [string]$TestOutputRoot = (Join-Path ([IO.Path]::GetTempPath()) 'codex-dashboard-generator-tests')
+  [string]$TestOutputRoot = (Join-Path ([IO.Path]::GetTempPath()) 'aud-gen'),
+  [switch]$KeepArtifacts
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -41,6 +42,41 @@ function Assert-Equal([string]$Name, [AllowNull()][object]$Actual, [AllowNull()]
   $assertions.Add([pscustomobject]@{ name = $Name; passed = [bool]$passed; actual = $Actual; expected = $Expected })
   if (-not $passed) {
     throw ('{0}: expected [{1}], got [{2}]' -f $Name, $Expected, $Actual)
+  }
+}
+function Remove-OwnedRunDirectory([string]$Path, [string]$OutputRoot) {
+  function To-ExtendedPath([string]$Value) {
+    if ($Value.StartsWith('\\?\')) { return $Value }
+    if ($Value.Length -lt 240) { return $Value }
+    if ($Value.StartsWith('\\')) { return ('\\?\UNC\' + $Value.Substring(2)) }
+    return ('\\?\' + $Value)
+  }
+  function From-ExtendedPath([string]$Value) {
+    if ($Value.StartsWith('\\?\UNC\')) { return ('\\' + $Value.Substring(8)) }
+    if ($Value.StartsWith('\\?\')) { return $Value.Substring(4) }
+    return $Value
+  }
+  $root = [IO.Path]::GetFullPath($Path)
+  $base = [IO.Path]::GetFullPath($OutputRoot).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+  if (-not $root.StartsWith($base, [StringComparison]::OrdinalIgnoreCase) -or $root.TrimEnd([IO.Path]::DirectorySeparatorChar).Equals($base.TrimEnd([IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to clean a path outside this TestOutputRoot run.' }
+  $rootItem = Get-Item -LiteralPath (To-ExtendedPath $root) -Force
+  if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Refusing to clean a run root that is a link.' }
+  $pending = [Collections.Generic.Stack[object]]::new()
+  $pending.Push([pscustomobject]@{ path = $root; finish = $false })
+  while ($pending.Count -gt 0) {
+    $entry = $pending.Pop()
+    $directory = [string]$entry.path
+    if ($entry.finish) { [IO.Directory]::Delete((To-ExtendedPath $directory), $false); continue }
+    $pending.Push([pscustomobject]@{ path = $directory; finish = $true })
+    foreach ($item in @(Get-ChildItem -LiteralPath (To-ExtendedPath $directory) -Force)) {
+      $itemPath = [IO.Path]::GetFullPath((From-ExtendedPath $item.FullName))
+      $deletePath = To-ExtendedPath $itemPath
+      if (-not $itemPath.StartsWith(($root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to clean an item outside this run.' }
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($item.PSIsContainer) { [IO.Directory]::Delete($deletePath, $false) } else { [IO.File]::Delete($deletePath) }
+      } elseif ($item.PSIsContainer) { $pending.Push([pscustomobject]@{ path = $itemPath; finish = $false }) }
+      else { [IO.File]::Delete($deletePath) }
+    }
   }
 }
 function Write-JsonFile([string]$Path, [object]$Value) {
@@ -189,14 +225,14 @@ function Invoke-Generator([string]$Scenario, [int]$ExpectedReused, [int]$Expecte
   Assert-Equal "$Scenario no legacy parser migration" $data.refresh.migrated 0
   Assert-RefreshCosts $Scenario $data $expectedCosts $cacheRoot
   $manifest = Read-JsonFile $manifestPath
-  Assert-Equal "$Scenario manifest cache version" $manifest.version 7
+  Assert-Equal "$Scenario manifest cache version" $manifest.version 8
   Assert-Equal "$Scenario manifest parser matches source" $manifest.parser $expectedParserFingerprint
   foreach ($entry in @($manifest.files)) {
     $record = Read-JsonFile (Join-Path $cacheRoot ([string]$entry.cache + '.json'))
     Assert-Equal "$Scenario manifest key is SHA256" ([string]$entry.key -match '^[a-f0-9]{64}$') $true
     Assert-Equal "$Scenario manifest cache matches key" $entry.cache $entry.key
     Assert-Equal "$Scenario manifest omits source path" ($null -eq $entry.PSObject.Properties['path']) $true
-    Assert-Equal "$Scenario cache record version $($entry.key)" $record.version 7
+    Assert-Equal "$Scenario cache record version $($entry.key)" $record.version 8
     Assert-Equal "$Scenario cache parser matches source $($entry.key)" $record.parser $expectedParserFingerprint
   }
   Assert-Equal "$Scenario HTML was generated" (Test-Path -LiteralPath (Join-Path $outputRoot 'codex-usage-dashboard.html')) $true
@@ -409,7 +445,7 @@ function Assert-SkillPrivacy([string]$Scenario) {
     Assert-Equal "$Scenario output privacy $($file.Name)" $safe $true
   }
   $manifest = Read-JsonFile $skillManifestPath
-  Assert-Equal "$Scenario skill manifest version" $manifest.version 7
+  Assert-Equal "$Scenario skill manifest version" $manifest.version 8
   Assert-Equal "$Scenario skill manifest parser matches source" $manifest.parser $expectedParserFingerprint
   foreach ($entry in @($manifest.files)) {
     Assert-Equal "$Scenario skill manifest only safe keys" ((@($entry.PSObject.Properties.Name | Sort-Object) -join ',') -eq 'cache,key,signature') $true
@@ -653,7 +689,7 @@ try {
 
   $recordPath = Get-CacheRecordPath '03-empty.jsonl'
   $validParser = (Read-JsonFile $recordPath).parser
-  Write-JsonFile $recordPath ([ordered]@{ version = 7; parser = $validParser; events = [pscustomobject]@{} })
+  Write-JsonFile $recordPath ([ordered]@{ version = 8; parser = $validParser; events = [pscustomobject]@{} })
   Invoke-Generator '06-invalid-event-shape-rebuild' 2 1 @('sessions\03-empty.jsonl')
 
   [IO.File]::WriteAllText($manifestPath, '{ invalid manifest', [Text.UTF8Encoding]::new($false))
@@ -858,10 +894,25 @@ try {
     failure = $failure
     scenarios = @($scenarios.ToArray())
     assertions = @($assertions.ToArray())
-    artifactPolicy = 'Synthetic inputs, output and logs are retained under testRun, metadataTestRoot and emptyMetadataTestRoot. The metadata workspaces are isolated under ignored synthetic-metadata-runs with ancestors checked for installed Skill directories. No cleanup or production writes occur.'
+    artifactPolicy = if ($KeepArtifacts) { 'KeepArtifacts preserved all synthetic fixtures, outputs, logs and summary under testRun and metadata roots.' } else { 'On success only this run directory is removed after its independent summary is saved under TestOutputRoot; on failure all artifacts remain. On success metadata fixture copies are removed after checking project ancestors for installed Skill directories.' }
   }
-  $resultPath = Join-Path $runRoot 'results.json'
-  Write-JsonFile $resultPath $summary
+  $runResultPath = Join-Path $runRoot 'results.json'
+  $resultPath = if ($failure -or $KeepArtifacts) { $runResultPath } else { Join-Path $outputBase 'latest-results.json' }
+  $summary.summaryPath = $resultPath
+  Write-JsonFile $runResultPath $summary
+  if ($null -eq $failure -and -not $KeepArtifacts) {
+    Copy-Item -LiteralPath $runResultPath -Destination $resultPath
+    $metadataBase = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'synthetic-metadata-runs')).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    foreach ($cleanupPath in @($metadataRunRoot, $emptyMetadataRoot)) {
+      if ($cleanupPath) {
+        $resolvedCleanup = [IO.Path]::GetFullPath($cleanupPath)
+        if ($resolvedCleanup.StartsWith($metadataBase, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedCleanup)) { Remove-OwnedRunDirectory $resolvedCleanup (Split-Path -Parent $resolvedCleanup) }
+      }
+    }
+    Remove-OwnedRunDirectory $runRoot $outputBase
+  } elseif ($KeepArtifacts -or $failure) {
+    $resultPath = $runResultPath
+  }
   Write-Output ('RESULT: ' + $resultPath)
   Write-Output ('RUNTIME: ' + $summary.runtime + '; ASSERTIONS: ' + $assertions.Count + '; PASSED: ' + $summary.passed)
 }

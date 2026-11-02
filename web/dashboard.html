@@ -34,6 +34,7 @@
       <button class="tab" data-page="token" aria-selected="true">Token 总览</button>
       <button class="tab" data-page="eff" aria-selected="false">请求与效率</button>
       <button class="tab" data-page="skill" aria-selected="false">Skill 说明读取</button>
+      <button class="tab" data-page="mechanism" aria-selected="false">机制使用</button>
     </nav>
     <section class="filters" id="usageFilters" aria-label="筛选条件">
       <label class="control">日期范围<select id="usagePreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30">近 30 天</option><option value="month" selected>本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
@@ -112,7 +113,7 @@
         <details class="skill-method"><summary>口径与审计边界</summary>
           <p class="note">记录的是可识别的读取命令，未核验文件实际读取成功。</p>
           <p class="note">仅统计主任务（会话），排除 guardian 与子代理，活动与归档日志去重。总览的轮次与任务跨 Skill 取并集；Skill × 轮次按每项 Skill 分别计，同轮跨日不重复计入区间总览。</p>
-          <p class="note">清单仅包含历史观测过的 Skill，不是完整安装清单。观察项只是复核线索，不代表质量判断，也不构成停用或删除建议。同名多处按去掉插件前缀后的名称比对，可能是有意保留的不同 Skill。</p>
+          <p class="note">当前 Skill 显示已知本地目录中发现的定义，历史读取显示曾留下可识别记录的项目；合并对照同时显示两者，均不是完整安装清单。观察项只是复核线索，不代表质量判断，也不构成停用或删除建议。</p>
           <p class="note">日期按 Asia/Shanghai，含首尾。快捷范围随快照截至日推进，自定义日期保持固定；与 Token 筛选独立。清单、同名线索和最近观测均截止所选结束日。</p>
           <p class="note">来源按说明文件位置区分个人、工作区、系统、插件或未知。未识别的读取方式、已缓存说明的复用不会计入。导出仅含当前筛选的汇总，不含会话正文、路径、任务或轮次标识。</p>
         </details>
@@ -120,16 +121,30 @@
         <p class="note" id="skillExportState" role="status" aria-live="polite"></p>
       </article>
       <section class="filters skill-filters" id="skillFilters" aria-label="Skill 独立筛选">
-        <label class="control">日期范围<select id="skillPreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30" selected>近 30 天</option><option value="month">本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
-        <label class="control">开始日期<input id="skillStart" type="date"></label>
-        <label class="control">结束日期<input id="skillEnd" type="date"></label>
+        <div class="skill-view-switch" role="group" aria-label="Skill 视图">
+          <button type="button" class="btn" data-skill-scope="inventory" aria-pressed="true">当前 Skill</button>
+          <button type="button" class="btn" data-skill-scope="history" aria-pressed="false">历史读取</button>
+          <button type="button" class="btn" data-skill-scope="combined" aria-pressed="false">合并对照</button>
+        </div>
+        <input id="skillScope" type="hidden" value="inventory">
+        <input id="skillSort" type="hidden" value="reads">
         <label class="control skill-search">名称或简介<input id="skillSearch" type="search" placeholder="搜索 Skill 名称或简介" maxlength="160"></label>
-        <label class="control">清单范围<select id="skillScope"><option value="history">历史观测</option><option value="inventory">当前目录</option><option value="combined">当前与历史</option></select></label>
-        <label class="control">用途分类<select id="skillCategory"><option value="all">全部用途</option></select></label>
-        <label class="control">来源<select id="skillSource"><option value="all">全部来源</option><option value="personal">个人</option><option value="workspace">工作区</option><option value="system">系统</option><option value="plugin">插件</option><option value="unknown">未知</option></select></label>
-        <label class="control">观察项<select id="skillObservation"><option value="all">全部观察项</option><option value="active">本期有读取</option><option value="unobserved">本期未观测（历史曾见）</option><option value="currentUnread">当前有定义、本期未观测</option><option value="notFound">当前未找到定义</option><option value="ambiguous">定义冲突</option><option value="single">本期仅 1 轮</option><option value="unknown">来源待确认</option><option value="duplicate">同名多处</option></select></label>
-        <label class="control">排序<select id="skillSort"><option value="reads">读取轮次：多到少</option><option value="readsAsc">读取轮次：少到多</option><option value="tasks">主任务数：多到少</option><option value="recent">最近观测：新到旧</option><option value="name">名称</option></select></label>
+        <label class="control">日期范围<select id="skillPreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30" selected>近 30 天</option><option value="month">本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
+        <div id="skillCustomDates" class="skill-custom-dates hidden">
+          <label class="control">开始日期<input id="skillStart" type="date"></label>
+          <label class="control">结束日期<input id="skillEnd" type="date"></label>
+        </div>
+        <details id="skillMoreFilters" class="skill-more-filters">
+          <summary>更多筛选<span id="skillMoreCount"></span></summary>
+          <div class="skill-more-controls">
+            <label class="control">来源<select id="skillSource"><option value="all">全部来源</option><option value="personal">个人</option><option value="workspace">工作区</option><option value="system">系统</option><option value="plugin">插件</option><option value="unknown">未知</option></select></label>
+            <label class="control">用途分类<select id="skillCategory"><option value="all">全部用途</option></select></label>
+            <label class="control">观察项<select id="skillObservation"><option value="all">全部观察项</option><option value="active">本期有读取</option><option value="unobserved">本期未观测</option><option value="review">需要复核</option></select></label>
+            <div class="skill-mobile-sort"><label class="control">排序<select id="skillMobileSort"><option value="reads">读取轮次</option><option value="tasks">主任务数</option><option value="recent">最近观测</option><option value="name">名称</option></select></label><button type="button" class="btn" id="skillSortDirection" aria-label="切换为升序">降序 ↓</button></div>
+          </div>
+        </details>
         <button class="btn" id="skillReset">重置筛选</button>
+        <div id="skillActiveFilters" class="skill-active-filters hidden" role="status" aria-label="已选筛选条件"></div>
         <p class="hint skill-filter-message" id="skillFilterMessage" role="status"></p>
       </section>
       <section class="cards skill-cards hidden" id="skillCards" aria-label="当前筛选 Skill 总览"></section>
@@ -172,6 +187,37 @@
         <label class="control">草稿预览<textarea id="skillPromptPreview" rows="6" readonly aria-label="任务口令草稿预览"></textarea></label>
         <button class="btn primary" id="skillCopyPrompt" type="button" disabled>复制任务口令草稿</button>
         <p class="note" id="skillComposerState" role="status" aria-live="polite"></p>
+      </article>
+    </section>
+    <section id="mechanism" class="hidden" aria-label="机制使用统计">
+      <article class="panel mechanism-panel">
+        <h2>机制使用</h2>
+        <p class="note skill-proxy-note">统计可识别动作，不代表执行成功或机制有效。仅主任务；旧精简历史可能没有覆盖。</p>
+        <p class="note" id="mechanismRange"></p>
+        <details class="skill-method"><summary>统计口径</summary>
+          <p class="note">仅覆盖当前可用源日志中的六类可识别动作，排除可识别的子代理与自动安全审查。读取、更新、派发和校验记录不证明命令已成功执行。</p>
+          <p class="note">各行按主任务、轮次与动作去重，同一动作跨日出现在所选区间内只计一次。总览的轮次和主任务跨类别取并集，不能把各行相加；最近观测只取当前日期区间。</p>
+          <p class="note">0表示本期未观测到可识别记录，不代表未使用。缺失历史的覆盖范围未知，不能据此计算成功率或有效率。</p>
+        </details>
+      </article>
+      <section class="filters mechanism-filters" id="mechanismFilters" aria-label="机制独立筛选">
+        <label class="control">日期范围<select id="mechanismPreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30" selected>近 30 天</option><option value="month">本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
+        <label class="control">开始日期<input id="mechanismStart" type="date"></label>
+        <label class="control">结束日期<input id="mechanismEnd" type="date"></label>
+        <button class="btn" id="mechanismReset">重置筛选</button>
+        <p class="hint skill-filter-message" id="mechanismFilterMessage" role="status"></p>
+      </section>
+      <section class="cards mechanism-cards hidden" id="mechanismCards" aria-label="机制观测总览"></section>
+      <article class="panel mechanism-panel">
+        <h2>可观测动作</h2>
+        <p class="skill-empty note" id="mechanismEmpty" role="status"></p>
+        <div class="mechanism-table-wrap hidden" id="mechanismTable">
+          <table class="mechanism-table">
+            <caption id="mechanismSummary"></caption>
+            <thead><tr><th scope="col">动作</th><th scope="col">观测轮次</th><th scope="col">涉及主任务</th><th scope="col">最近观测</th></tr></thead>
+            <tbody id="mechanismRows"></tbody>
+          </table>
+        </div>
       </article>
     </section>
     <div class="info-modal-backdrop hidden" id="infoModal">

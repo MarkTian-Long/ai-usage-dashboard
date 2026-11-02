@@ -53,27 +53,34 @@ function fixture() {
 // Independent sets over API records establish expected card, row and chart values.
 function reference(data, filters) {
   const past = data.skills.activity.filter(event => event.date <= filters.end);
-  const keys = [...new Set(past.map(identity))], names = new Map(), metadata = new Map((data.skills.metadata || []).map(row => [identity(row), row]));
+  const inventory = new Map((data.skills.inventory || []).map(row => [identity(row), row]));
+  const keys = [...new Set([...past.map(identity), ...(filters.scope === 'history' ? [] : inventory.keys())])];
+  const names = new Map(), metadata = new Map((data.skills.metadata || []).map(row => [identity(row), row]));
   for (const key of keys) {
-    const row = past.find(event => identity(event) === key), name = row.skill.split(':').at(-1).toLowerCase();
+    const row = past.find(event => identity(event) === key) || inventory.get(key), name = row.skill.split(':').at(-1).toLowerCase();
     if (!names.has(name)) names.set(name, new Set()); names.get(name).add(key);
   }
-  const rows = keys.map(key => {
-    const all = past.filter(event => identity(event) === key), period = all.filter(event => event.date >= filters.start), first = all[0];
+  const rows = keys.filter(key => filters.scope !== 'inventory' || inventory.has(key)).map(key => {
+    const all = past.filter(event => identity(event) === key), period = all.filter(event => event.date >= filters.start), first = all[0] || inventory.get(key);
     const row = { skill: first.skill, source: first.source, readTurns: new Set(period.map(event => event.turn)).size,
-      mainTasks: new Set(period.map(event => event.task)).size, lastObservedDate: all.map(event => event.date).sort().at(-1) };
-    const description = metadata.get(key);
+      mainTasks: new Set(period.map(event => event.task)).size, lastObservedDate: all.map(event => event.date).sort().at(-1) || null };
+    const description = inventory.get(key) || metadata.get(key);
     row.currentName = description?.name || ''; row.currentDescription = description?.description || ''; row.metadataStatus = description?.status || 'unavailable';
     const translated = translations[row.source + '|' + row.skill];
     row.currentDescriptionZh = row.metadataStatus === 'available' && translated?.original === row.currentDescription ? translated.zh : '';
     row.duplicate = names.get(row.skill.split(':').at(-1).toLowerCase()).size > 1; return row;
   }).filter(row => (!filters.search.trim() || [row.skill, row.currentName, row.currentDescription, row.currentDescriptionZh].join('\n').toLowerCase().includes(filters.search.trim().toLowerCase()))
     && (filters.source === 'all' || row.source === filters.source)
-    && ({ all: true, active: row.readTurns > 0, unobserved: row.readTurns === 0, single: row.readTurns === 1, unknown: row.source === 'unknown', duplicate: row.duplicate })[filters.observation]);
+    && ({ all: true, active: row.readTurns > 0, unobserved: row.readTurns === 0,
+      review: row.duplicate || inventory.get(identity(row))?.status === 'ambiguous' || (inventory.get(identity(row))?.copies || 0) > 1
+        || (data.skills.inventorySchema === 1 && !inventory.has(identity(row))) || row.source === 'unknown' })[filters.observation]);
   const byName = (a, b) => a.skill.localeCompare(b.skill) || a.source.localeCompare(b.source);
   rows.sort(({ reads: (a, b) => b.readTurns - a.readTurns || byName(a, b), readsAsc: (a, b) => a.readTurns - b.readTurns || byName(a, b),
     tasks: (a, b) => b.mainTasks - a.mainTasks || b.readTurns - a.readTurns || byName(a, b),
-    recent: (a, b) => b.lastObservedDate.localeCompare(a.lastObservedDate) || byName(a, b), name: byName })[filters.sort]);
+    tasksAsc: (a, b) => a.mainTasks - b.mainTasks || a.readTurns - b.readTurns || byName(a, b),
+    recent: (a, b) => (b.lastObservedDate || '').localeCompare(a.lastObservedDate || '') || byName(a, b),
+    recentAsc: (a, b) => (a.lastObservedDate || '9999').localeCompare(b.lastObservedDate || '9999') || byName(a, b),
+    name: byName, nameDesc: (a, b) => -byName(a, b) })[filters.sort]);
   const selected = new Set(rows.map(identity)), events = past.filter(event => event.date >= filters.start && selected.has(identity(event)));
   const summary = { activeSkills: rows.filter(row => row.readTurns > 0).length, readTurns: new Set(events.map(event => event.turn)).size,
     mainTasks: new Set(events.map(event => event.task)).size, skillTurnRecords: rows.reduce((sum, row) => sum + row.readTurns, 0) };
@@ -129,12 +136,28 @@ function noIdentifiers(value) {
     return page.evaluate(() => Object.fromEntries(['preset', 'start', 'end', 'search', 'source', 'scope', 'category', 'observation', 'sort']
       .map(key => [key, document.querySelector('#skill' + key[0].toUpperCase() + key.slice(1))?.value ?? ({ scope: 'history', category: 'all' })[key]])));
   }
+  async function chooseSkillScope(scope) {
+    await page.locator('[data-skill-scope="' + scope + '"]').click();
+  }
+  async function selectSkillAdvanced(id, value) {
+    const details = page.locator('#skillMoreFilters');
+    if (!await details.evaluate(node => node.open)) await details.locator('summary').click();
+    await page.locator('#' + id).selectOption(value);
+  }
+  async function selectSkillSort(sort) {
+    const column = { name: 'name', nameDesc: 'name', reads: 'reads', readsAsc: 'reads', tasks: 'tasks', tasksAsc: 'tasks', recent: 'recent', recentAsc: 'recent' }[sort];
+    assert.ok(column, 'A known sort target maps to a table header');
+    for (let tries = 0; tries < 2 && await page.locator('#skillSort').inputValue() !== sort; tries++) {
+      await page.locator('[data-skill-sort="' + column + '"]').click();
+    }
+    assert.equal(await page.locator('#skillSort').inputValue(), sort);
+  }
   async function compare() {
     const { state, data } = await apiSnapshot(), chosen = await filters();
     assert.equal(await page.evaluate(() => lastUpdated), state.updated); assert.equal(data.skills.activitySchema, 1);
     const expected = reference(data, chosen);
     const rows = await page.locator('#skillRows tr').evaluateAll(elements => elements.map(row => [...row.children].map((cell, index) => index === 0 ? cell.querySelector('.skill-identity').textContent : cell.textContent.trim())));
-    assert.deepEqual(rows.map(row => [row[0], row[1], row[4], row[5], row[6]]), expected.rows.map(row => [row.skill, sources[row.source], String(row.readTurns), String(row.mainTasks), row.lastObservedDate]));
+    assert.deepEqual(rows.map(row => [row[0], row[1], row[4], row[5], row[6]]), expected.rows.map(row => [row.skill, sources[row.source], String(row.readTurns), String(row.mainTasks), row.lastObservedDate || '—']));
     assert.deepEqual((await page.locator('#skillCards .value').allTextContents()).map(Number), Object.values(expected.summary));
     const trend = await page.locator('#skillTrend .barcol').evaluateAll(elements => elements.map(row => ({ date: row.dataset.date, readTurns: Number(row.dataset.reads) })));
     assert.deepEqual(trend, expected.trend);
@@ -169,6 +192,7 @@ function noIdentifiers(value) {
     if (!zero) {
       const first = current.data.skills.activity.map(row => row.date).sort()[0] || current.data.skills.asOf;
       const date = new Date(Date.parse(first + 'T00:00:00Z') - dayMs).toISOString().slice(0, 10);
+      await page.locator('#skillPreset').selectOption('custom');
       await page.locator('#skillStart').fill(date); await page.locator('#skillEnd').fill(date); await page.locator('#skillEnd').blur();
       current = await compare(); zero = { date, readTurns: 0 };
     }
@@ -388,12 +412,12 @@ function noIdentifiers(value) {
     await compare();
     await quantities();
     if (synthetic) {
-      await page.locator('#skillScope').selectOption('inventory');
+      await chooseSkillScope('inventory');
       assert.ok(await page.locator('#skillRows').innerText().then(text => text.includes('fresh-report')));
       assert.match(await page.locator('#skillRows').innerText(), /截至所选日未观测到读取/);
-      await page.locator('#skillScope').selectOption('combined');
+      await chooseSkillScope('combined');
       assert.match(await page.locator('#skillRows').innerText(), /本次未发现/);
-      await page.locator('#skillCategory').selectOption('visual');
+      await selectSkillAdvanced('skillCategory', 'visual');
       assert.ok(await page.locator('#skillRows tr').count() > 0);
       await page.locator('#skillReset').click();
       await page.locator('#skillChoices input[data-skill-index="0"]').check();
@@ -413,15 +437,17 @@ function noIdentifiers(value) {
     await page.locator('#skillTrendPanel').screenshot({ path: path.join(output, 'skill-quantities-desktop.png') });
     for (const preset of ['today', 'days7', 'month', 'all', 'days30']) { await page.locator('#skillPreset').selectOption(preset); await compare(); }
     record('All date presets match API activity and fixed 7/30-day counts');
-    for (const observation of ['active', 'unobserved', 'single', 'unknown', 'duplicate', 'all']) { await page.locator('#skillObservation').selectOption(observation); await compare(); }
-    for (const source of ['personal', 'workspace', 'system', 'plugin', 'unknown', 'all']) { await page.locator('#skillSource').selectOption(source); await compare(); }
-    for (const sort of ['readsAsc', 'tasks', 'recent', 'name', 'reads']) { await page.locator('#skillSort').selectOption(sort); await compare(); }
+    for (const observation of ['active', 'unobserved', 'review', 'all']) { await selectSkillAdvanced('skillObservation', observation); await compare(); }
+    for (const source of ['personal', 'workspace', 'system', 'plugin', 'unknown', 'all']) { await selectSkillAdvanced('skillSource', source); await compare(); }
+    for (const sort of ['readsAsc', 'tasks', 'recent', 'name', 'reads']) { await selectSkillSort(sort); await compare(); }
     await page.locator('#skillSearch').fill('no-such-synthetic-skill-928'); await compare();
     assert.match(await page.locator('#skillEmpty').innerText(), /没有匹配/);
     await page.locator('#skillReset').click();
-    assert.deepEqual(await filters(), { preset: 'days30', start: initial.data.skills.windows.days30.start, end: initial.data.skills.asOf, search: '', source: 'all', scope: 'history', category: 'all', observation: 'all', sort: 'reads' });
+    const resetScope = initial.data.skills.inventorySchema === 1 ? 'inventory' : 'history';
+    assert.deepEqual(await filters(), { preset: 'days30', start: initial.data.skills.windows.days30.start, end: initial.data.skills.asOf, search: '', source: 'all', scope: resetScope, category: 'all', observation: 'all', sort: 'reads' });
     record('Name, source, objective observation and sorting filters work; reset returns to all within 30 days');
-    const described = initial.data.skills.metadata.find(row => row.status === 'available' && row.description.trim());
+    const currentMetadata = resetScope === 'inventory' ? initial.data.skills.inventory : initial.data.skills.metadata;
+    const described = currentMetadata.find(row => row.status === 'available' && row.description.trim());
     assert.match(await page.locator('#skillMetadataNote').innerText(), /当前目录扫描截至.*历史读取截止.*目录扫描不增加读取计数/);
     if (described) {
       await page.locator('#skillSearch').fill(described.description.trim().split(/\r?\n/)[0].slice(0, 35));
@@ -435,7 +461,7 @@ function noIdentifiers(value) {
       await page.locator('#skillReset').click();
     }
     record('Current local metadata can be searched and expanded without changing historical counts');
-    const translatedMetadata = initial.data.skills.metadata.find(row => translations[row.source + '|' + row.skill]?.original === row.description && row.status === 'available');
+    const translatedMetadata = currentMetadata.find(row => translations[row.source + '|' + row.skill]?.original === row.description && row.status === 'available');
     if (translatedMetadata) {
       const zh = translations[translatedMetadata.source + '|' + translatedMetadata.skill].zh;
       await page.locator('#skillSearch').fill(zh.slice(0, 12));
@@ -458,9 +484,11 @@ function noIdentifiers(value) {
       record('Exact local Chinese interpretations are the default, searchable, shown with original text and exported without replacing it');
     }
     const first = [...initial.data.skills.activity].sort((a, b) => a.date.localeCompare(b.date))[0], customDate = first?.date || initial.data.skills.asOf;
+    await chooseSkillScope('history');
+    await page.locator('#skillPreset').selectOption('custom');
     await page.locator('#skillStart').fill(customDate); await page.locator('#skillEnd').fill(customDate); await page.locator('#skillEnd').blur();
-    if (first) { await page.locator('#skillSource').selectOption(first.source); await page.locator('#skillSearch').fill(first.skill); }
-    await page.locator('#skillSort').selectOption('recent');
+    if (first) { await selectSkillAdvanced('skillSource', first.source); await page.locator('#skillSearch').fill(first.skill); }
+    await selectSkillSort('recent');
     const current = await compare(); assert.equal(current.chosen.preset, 'custom');
     assert.ok(current.expected.rows.every(row => row.lastObservedDate <= customDate));
     const downloadPromise = page.waitForEvent('download'); await page.locator('#skillExport').click();

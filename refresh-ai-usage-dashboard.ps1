@@ -14,7 +14,7 @@ $out=Join-Path $OutputRoot 'codex-usage-dashboard.html'
 $dataOut=Join-Path $OutputRoot 'codex-usage-dashboard-data.json'
 $cacheDir=Join-Path $OutputRoot '.codex-usage-dashboard-cache'
 $manifestPath=Join-Path $cacheDir 'manifest.json'
-$cacheVersion=7
+$cacheVersion=8
 $tz=[TimeSpan]::FromHours(8)
 $m=New-Object Threading.Mutex($false,$MutexName)
 try {$mutexAcquired=$m.WaitOne(300000)}
@@ -41,10 +41,18 @@ using System.Text;
 
 public static class AiUsageEventOpsV1 {
     private static readonly HashSet<string> Kinds = new HashSet<string>(
-        new[] { "token_count", "token_usage_record", "thread_settings_applied", "task_started", "task_complete", "compacted", "context_compacted", "skill_read" }, StringComparer.InvariantCultureIgnoreCase);
+        new[] { "token_count", "token_usage_record", "thread_settings_applied", "task_started", "task_complete", "compacted", "context_compacted", "skill_read", "mechanism_action", "mechanism_exclusion" }, StringComparer.InvariantCultureIgnoreCase);
+    private static readonly HashSet<string> Mechanisms = new HashSet<string>(
+        new[] { "checkpoint_read", "checkpoint_write", "event_read", "event_write", "agent_dispatch", "validation_run" }, StringComparer.Ordinal);
     private static readonly HashSet<string> Sources = new HashSet<string>(
         new[] { "personal", "workspace", "system", "plugin", "unknown" }, StringComparer.InvariantCultureIgnoreCase);
-    private static readonly string[] Fields = { "mo", "ef", "sc", "turn", "r", "l", "t", "du", "ft", "hf", "er", "w", "skill", "source" };
+    private static readonly string[] Fields = { "mo", "ef", "sc", "turn", "r", "l", "t", "du", "ft", "hf", "er", "w", "skill", "source", "mc" };
+    private static bool MechanismKind(object kind) { return Is(kind,"mechanism_action") || Is(kind,"mechanism_exclusion"); }
+    public static bool LegacyVersion7(string parser) {
+        return parser == "c1af871d0807f9d76bad2f167c8968534ed2b5917780ac308d76850ad7674402" ||
+               parser == "b2b4a86b04ab35da054fc8617660c1a167b6e9c829e1367214cfd9fece4ef71b" ||
+               parser == "68ac2fa58e2e35096bc8b696abe8429a54faf7e17a579f8eb7bf99f457b13fbd";
+    }
     private static object Value(PSObject item, string name) {
         PSPropertyInfo property = item.Properties[name];
         return property == null ? null : property.Value;
@@ -89,8 +97,10 @@ public static class AiUsageEventOpsV1 {
             if (Is(kind, "skill_read")) {
                 object source = Value(item, "source");
                 if (!Text(turn) || !Text(Value(item, "skill")) || !(source is string) || !Sources.Contains((string)source)) Fail("Invalid stored skill event");
-            } else if (!Text(Value(item, "mo")) || !Text(Value(item, "ef")) ||
-                       !(Is(Value(item, "sc"), "task") || Is(Value(item, "sc"), "auto_review"))) Fail("Invalid stored attribution");
+            } else if (Is(kind,"mechanism_action")) {
+                if (!Text(turn) || !(Value(item,"mc") is string) || !Mechanisms.Contains((string)Value(item,"mc"))) Fail("Invalid stored mechanism event");
+            } else if (!MechanismKind(kind) && (!Text(Value(item, "mo")) || !Text(Value(item, "ef")) ||
+                       !(Is(Value(item, "sc"), "task") || Is(Value(item, "sc"), "auto_review")))) Fail("Invalid stored attribution");
             if (Is(kind, "token_count") || Is(kind, "token_usage_record")) {
                 bool response = Is(kind, "token_usage_record");
                 foreach (string name in new[] { "l", "t" }) {
@@ -212,7 +222,7 @@ public static class AiUsageEventOpsV1 {
             object last = Value(item, "l"), cumulative = Value(item, "t");
             object[] fields = { session, Value(item, "a"), kind, Value(item, "mo"), Value(item, "ef"), Value(item, "sc"), Value(item, "turn"), Value(item, "r"),
                 last == null ? "" : VectorText(last, ",", Int32.MaxValue), cumulative == null ? "" : VectorText(cumulative, ",", Int32.MaxValue),
-                Value(item, "du"), Value(item, "ft"), Value(item, "hf"), Value(item, "er"), Value(item, "w"), Value(item, "skill"), Value(item, "source") };
+                Value(item, "du"), Value(item, "ft"), Value(item, "hf"), Value(item, "er"), Value(item, "w"), Value(item, "skill"), Value(item, "source"), Value(item,"mc") };
             string identity = EventIdentity(fields,jsonFallback);
             bool first = identities.Add(identity);
             if (!historical || first) all.Add(item);
@@ -233,9 +243,10 @@ public static class AiUsageEventOpsV1 {
         object storedSource=native!=null?native.source:Value(stored,"source");
         object parser=native!=null?native.parser:Value(stored,"parser");
         bool allowed=false;foreach(string candidate in compatible)if(Equal(candidate,LanguagePrimitives.ConvertTo<string>(parser))){allowed=true;break;}
+        bool legacy = version == 8 && LanguagePrimitives.Equals(storedVersion,7,true,CultureInfo.InvariantCulture) && LegacyVersion7(LanguagePrimitives.ConvertTo<string>(parser));
         if(!LanguagePrimitives.Equals(schema,1,true,CultureInfo.InvariantCulture)||
-           !LanguagePrimitives.Equals(storedVersion,version,true,CultureInfo.InvariantCulture)||
-           !Equal(source,LanguagePrimitives.ConvertTo<string>(storedSource))||!Equal(entryParser,LanguagePrimitives.ConvertTo<string>(parser))||!allowed)
+           !(legacy || (LanguagePrimitives.Equals(storedVersion,version,true,CultureInfo.InvariantCulture) && allowed))||
+           !Equal(source,LanguagePrimitives.ConvertTo<string>(storedSource))||!Equal(entryParser,LanguagePrimitives.ConvertTo<string>(parser)))
             Fail("Invalid retained event envelope");
         object[] events;
         if(native!=null)events=native.events;
@@ -246,6 +257,10 @@ public static class AiUsageEventOpsV1 {
             else foreach(object item in sequence)input.Add(item);
             var validated=Validate(input.ToArray());events=new object[validated.Count];
             for(int i=0;i<events.Length;i++)events[i]=validated[i];
+        }
+        if(legacy)foreach(object raw in events) {
+            Row row=raw as Row;object kind=row!=null?row.k:Value(PSObject.AsPSObject(raw),"k");
+            if(MechanismKind(kind))Fail("Legacy history has no mechanism coverage");
         }
         string earliest=EarliestUsage(events);
         AddCompactSource(events,true,identities,all,matched,jsonIdentity);
@@ -268,7 +283,7 @@ public static class AiUsageEventOpsV1 {
     // Keep the long-lived event set compact; transient JSON/PSObject graphs are
     // discarded after each source. Original cache/history bytes stay unchanged.
     public sealed class Row {
-        public string s, a, k, mo, ef, sc, turn, r, w, skill, source;
+        public string s, a, k, mo, ef, sc, turn, r, w, skill, source, mc;
         public object l, t, du, ft;
         public long i;
         public bool hf, er, provenResponse;
@@ -279,7 +294,7 @@ public static class AiUsageEventOpsV1 {
             s = (string)Value(p,"s"); a = (string)Value(p,"a"); k = (string)Value(p,"k");
             mo = Value(p,"mo") as string; ef = Value(p,"ef") as string; sc = Value(p,"sc") as string;
             turn = Value(p,"turn") as string; r = LanguagePrimitives.ConvertTo<string>(Value(p,"r")); w = LanguagePrimitives.ConvertTo<string>(Value(p,"w"));
-            skill = Value(p,"skill") as string; source = Value(p,"source") as string;
+            skill = Value(p,"skill") as string; source = Value(p,"source") as string; mc = Value(p,"mc") as string;
             l = Value(p,"l"); t = Value(p,"t"); du = Value(p,"du"); ft = Value(p,"ft");
             i = LanguagePrimitives.ConvertTo<long>(Value(p,"i"));
             hf = Value(p,"hf") is bool && (bool)Value(p,"hf");
@@ -306,7 +321,7 @@ public static class AiUsageEventOpsV1 {
                 Dictionary<string,object> p=e.Stored;
                 object[] fields={e.s,e.a,e.k,Get(p,"mo"),Get(p,"ef"),Get(p,"sc"),Get(p,"turn"),Get(p,"r"),
                     VectorText(Get(p,"l"),",",Int32.MaxValue),VectorText(Get(p,"t"),",",Int32.MaxValue),
-                    Get(p,"du"),Get(p,"ft"),Get(p,"hf"),Get(p,"er"),Get(p,"w"),Get(p,"skill"),Get(p,"source")};
+                    Get(p,"du"),Get(p,"ft"),Get(p,"hf"),Get(p,"er"),Get(p,"w"),Get(p,"skill"),Get(p,"source"),Get(p,"mc")};
                 string identity=EventIdentity(fields,jsonFallback);
                 bool first=identities.Add(identity);e.Stored=null;
                 if(!historical||first)all.Add(e);
@@ -347,10 +362,12 @@ public static class AiUsageEventOpsV1 {
             bool skill=Is(kind,"skill_read"),token=Is(kind,"token_count")||Is(kind,"token_usage_record");
             if(skill) {
                 if(!Text(Get(p,"turn"))||!Text(Get(p,"skill"))||!(Get(p,"source") is string)||!Sources.Contains((string)Get(p,"source")))Fail("Invalid stored skill event");
-            } else if(!Text(Get(p,"mo"))||!Text(Get(p,"ef"))||!(Is(Get(p,"sc"),"task")||Is(Get(p,"sc"),"auto_review")))Fail("Invalid stored attribution");
+            } else if(Is(kind,"mechanism_action")) {
+                if(!Text(Get(p,"turn"))||!(Get(p,"mc") is string)||!Mechanisms.Contains((string)Get(p,"mc")))Fail("Invalid stored mechanism event");
+            } else if(!MechanismKind(kind)&&(!Text(Get(p,"mo"))||!Text(Get(p,"ef"))||!(Is(Get(p,"sc"),"task")||Is(Get(p,"sc"),"auto_review"))))Fail("Invalid stored attribution");
             // Nonstandard unused legacy shapes retain the exact host PSObject
             // and JSON identity behavior through the platform fallback.
-            foreach(string name in new[]{"mo","ef","sc","r","w","skill","source"})if(Get(p,name)!=null&&!(Get(p,name) is string))throw new NotSupportedException("Use host legacy field semantics");
+            foreach(string name in new[]{"mo","ef","sc","r","w","skill","source","mc"})if(Get(p,name)!=null&&!(Get(p,name) is string))throw new NotSupportedException("Use host legacy field semantics");
             if(!token&&(Get(p,"l")!=null||Get(p,"t")!=null))throw new NotSupportedException("Use host legacy vector semantics");
             if(token) {
                 bool response=Is(kind,"token_usage_record");
@@ -370,7 +387,7 @@ public static class AiUsageEventOpsV1 {
             foreach(string name in new[]{"du","ft"})if(Get(p,name) is Dictionary<string,object>||Get(p,name) is object[])throw new NotSupportedException("Use host legacy scalar semantics");
             p["a"]=timestamp.ToUniversalTime().ToString("o",CultureInfo.InvariantCulture);
             result[i]=new Row {s=(string)session,a=(string)p["a"],i=LanguagePrimitives.ConvertTo<long>(Get(p,"i")),k=(string)kind,
-                mo=Str(p,"mo"),ef=Str(p,"ef"),sc=Str(p,"sc"),turn=Str(p,"turn"),r=Str(p,"r"),w=Str(p,"w"),skill=Str(p,"skill"),source=Str(p,"source"),
+                mo=Str(p,"mo"),ef=Str(p,"ef"),sc=Str(p,"sc"),turn=Str(p,"turn"),r=Str(p,"r"),w=Str(p,"w"),skill=Str(p,"skill"),source=Str(p,"source"),mc=Str(p,"mc"),
                 l=Get(p,"l"),t=Get(p,"t"),du=Get(p,"du"),ft=Get(p,"ft"),hf=Get(p,"hf") is bool&&(bool)Get(p,"hf"),er=Get(p,"er") is bool&&(bool)Get(p,"er"),At=timestamp,Stored=p};
         }
         return result;
@@ -389,6 +406,11 @@ public static class AiUsageEventOpsV1 {
     public static object[] Skills(List<object> events) {
         List<object> result = new List<object>();
         foreach (object raw in events) if (Is(((Row)raw).k,"skill_read")) result.Add(raw);
+        return result.ToArray();
+    }
+    public static object[] MechanismEvents(List<object> events) {
+        var result = new List<object>();
+        foreach(object raw in events)if(MechanismKind(((Row)raw).k))result.Add(raw);
         return result.ToArray();
     }
     private static string Date(DateTimeOffset at) { return at.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
@@ -421,7 +443,7 @@ public static class AiUsageEventOpsV1 {
         var groupNames = new List<object>();
         foreach (object raw in events) {
             Row e = (Row)raw;
-            if (Is(e.k,"skill_read")) continue;
+            if (Is(e.k,"skill_read") || MechanismKind(e.k)) continue;
             List<Row> group;
             if (!groups.TryGetValue(e.s,out group)) {groups[e.s] = group = new List<Row>();groupNames.Add(e.s);}
             group.Add(e);
@@ -872,6 +894,18 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
     }
     return $false
   }
+  function ExcludeMechanismSession($p){
+    if((ExcludeSkillSession $p) -or (AutoReviewSession $p)){return $true}
+    if((T $p agent_role) -match 'child' -or (T $p thread_source) -match 'child'){return $true}
+    foreach($field in 'source','thread_source'){
+      $value=$p.PSObject.Properties[$field]
+      if($value -and $value.Value -and (($value.Value -is [string] -and $value.Value -match 'child') -or $value.Value.PSObject.Properties['child'])){return $true}
+    }
+    return $false
+  }
+  function MechanismExclusion($events,[string]$session,[long]$line){
+    if($session){$events.Add([pscustomobject][ordered]@{s=$session;a='1970-01-01T00:00:00.0000000Z';i=$line;k='mechanism_exclusion'})}
+  }
   function LiteralValue($node){
     if($node -is [System.Management.Automation.Language.StringConstantExpressionAst]){return [string]$node.Value}
     if($node -is [System.Management.Automation.Language.ConstantExpressionAst] -and $null -ne $node.Value){return [string]$node.Value}
@@ -910,8 +944,8 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
     if(-not $name){$name='unknown-'+(PathKey $normalized).Substring(0,12)}
     [pscustomobject]@{skill=$name;source=$source}
   }
-  function ShellSkillReads([string]$command,[string]$cwd){
-    if(-not $command -or $command -notmatch '(?i)SKILL\.md'){return}
+  function ShellSkillReads([string]$command,[string]$cwd,[switch]$ReturnPaths){
+    if(-not $command -or (-not $ReturnPaths -and $command -notmatch '(?i)SKILL\.md')){return}
     $parseTokens=$null;$parseErrors=$null
     $ast=[System.Management.Automation.Language.Parser]::ParseInput($command,[ref]$parseTokens,[ref]$parseErrors)
     if($parseErrors.Count -gt 0){return}
@@ -959,7 +993,7 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
         if($search -and -not $hasPattern){$hasPattern=$true;continue}
         $literalPaths.Add($arg)
       }
-      foreach($path in $literalPaths){SkillIdentity $path $cwd}
+      foreach($path in $literalPaths){if($ReturnPaths){$path}else{SkillIdentity $path $cwd}}
     }
   }
   function DecodeJsString([string]$token){
@@ -976,8 +1010,8 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
       }
     })
   }
-  function WrappedCommands([string]$code,[string]$cwd){
-    if(-not $code -or $code -notmatch '(?i)SKILL\.md'){return}
+  function WrappedCommands([string]$code,[string]$cwd,[switch]$ForMechanisms){
+    if(-not $code -or (-not $ForMechanisms -and $code -notmatch '(?i)SKILL\.md')){return}
     # Tokenize strings/comments before recognizing calls so quoted code is inert.
     $pattern='(?s)//[^\r\n]*|/\*.*?\*/|/(?:\\.|[^/\\\r\n\[]|\[(?:\\.|[^\]\\])*\])+/[dgimsuvy]*|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|`(?:\\.|[^`\\])*`|[a-zA-Z_$][\w$]*|=>|&&|\|\||[^\s]'
     $tokens=@([regex]::Matches($code,$pattern)|Where-Object {$_.Value -notmatch '^//|^/\*'}|ForEach-Object {$_.Value})
@@ -1030,9 +1064,128 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
       }
     }
   }
+  function MechanismFile([string]$path,[string]$action){
+    $leaf=($path -split '[/\\]')[-1]
+    if($leaf -match '^(?:.+-)?CURRENT\.md$'){'checkpoint_'+$action}
+    elseif($leaf -match '^(?:.+-)?EVENTS\.md$'){'event_'+$action}
+  }
+  function SafeMechanismCommand($node){
+    $ancestor=$node.Parent
+    while($ancestor){
+      if($ancestor -is [System.Management.Automation.Language.IfStatementAst] -or
+         $ancestor -is [System.Management.Automation.Language.LoopStatementAst] -or
+         $ancestor -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+         $ancestor -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+         $ancestor.GetType().Name -in 'PipelineChainAst','SwitchStatementAst','TrapStatementAst','TryStatementAst','BinaryExpressionAst','TernaryExpressionAst'){return $false}
+      $ancestor=$ancestor.Parent
+    }
+    return $true
+  }
+  function ShellMechanisms([string]$command,[string]$cwd,[int]$depth=0){
+    if(-not $command -or $depth -gt 2 -or $command -notmatch '(?i)(?:CURRENT|EVENTS)\.md|Test-(?:Workspace|ChangedPaths|WorkflowClosure|WorkspaceConsistency|SkillRegistry|ModelRoutingCoverage)\.ps1'){return}
+    $parseTokens=$null;$parseErrors=$null
+    $ast=[System.Management.Automation.Language.Parser]::ParseInput($command,[ref]$parseTokens,[ref]$parseErrors)
+    if($parseErrors.Count -or $ast.FindAll({param($n) $n.GetType().Name -in 'ReturnStatementAst','ExitStatementAst','ThrowStatementAst','BreakStatementAst','ContinueStatementAst'},$true).Count){return}
+    foreach($path in @(ShellSkillReads $command $cwd -ReturnPaths)){MechanismFile $path 'read'}
+    foreach($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]},$true)){
+      if(-not (SafeMechanismCommand $node)){continue}
+      $name=$node.GetCommandName();if(-not $name){continue}
+      $leaf=($name -split '[/\\]')[-1]
+      if($leaf -match '^Test-(?:Workspace|ChangedPaths|WorkflowClosure|WorkspaceConsistency|SkillRegistry|ModelRoutingCoverage)\.ps1$'){
+        # A locally declared function with a matching name is not a file run.
+        $shadow=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$true)|Where-Object {$_.Name -eq $name})
+        if(-not $shadow.Count){'validation_run'}
+        continue
+      }
+      $elements=@($node.CommandElements|Select-Object -Skip 1)
+      if($leaf -in 'powershell','powershell.exe','pwsh','pwsh.exe'){
+        for($i=0;$i -lt $elements.Count-1;$i++){
+          $element=$elements[$i]
+          $flag=if($element -is [System.Management.Automation.Language.CommandParameterAst]){$element.ParameterName}else{LiteralValue $element}
+          if($flag -in 'File','-File'){
+            foreach($path in @(LiteralValue $elements[$i+1])){if(($path -split '[/\\]')[-1] -match '^Test-(?:Workspace|ChangedPaths|WorkflowClosure|WorkspaceConsistency|SkillRegistry|ModelRoutingCoverage)\.ps1$'){'validation_run'}}
+            break
+          }
+          if($flag -in 'Command','-Command','c','-c'){
+            foreach($inline in @(LiteralValue $elements[$i+1])){ShellMechanisms $inline $cwd ($depth+1)}
+            break
+          }
+        }
+      }
+      if($name -notin 'Set-Content','Add-Content','Out-File'){continue}
+      if(@($elements|Where-Object {$_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'WhatIf'}).Count){continue}
+      $paths=[Collections.Generic.List[string]]::new();$positional=$null;$explicitPath=$false
+      for($i=0;$i -lt $elements.Count;$i++){
+        $element=$elements[$i]
+        if($element -is [System.Management.Automation.Language.CommandParameterAst]){
+          if($element.ParameterName -in 'Path','LiteralPath','FilePath'){
+            $explicitPath=$true;$argument=$element.Argument
+            if(-not $argument -and $i+1 -lt $elements.Count){$i++;$argument=$elements[$i]}
+            foreach($path in @(LiteralValue $argument)){if($path){$paths.Add($path)}}
+          }elseif(-not $element.Argument -and $element.ParameterName -notin 'Append','NoNewline','Force','PassThru','Confirm','NoClobber'){$i++}
+        }elseif($null -eq $positional){$positional=$element}
+      }
+      if(-not $explicitPath){foreach($path in @(LiteralValue $positional)){if($path){$paths.Add($path)}}}
+      foreach($path in $paths){MechanismFile $path 'write'}
+    }
+  }
+  function PatchMechanisms([string]$patch){
+    if(-not $patch){return}
+    $lines=@($patch -split '\r?\n')
+    if($lines[0] -ne '*** Begin Patch' -or ($lines|Where-Object {$_})[-1] -ne '*** End Patch'){return}
+    $targets=[Collections.Generic.List[string]]::new();$changed=$false
+    foreach($line in $lines){
+      if($line -match '^\*\*\* (Add|Delete|Update) File: (.+)$' -or $line -eq '*** End Patch'){
+        if($changed){foreach($path in $targets){MechanismFile $path 'write'}}
+        $targets.Clear();$changed=$false
+        if($line -ne '*** End Patch'){$targets.Add($Matches[2]);$changed=$Matches[1] -in 'Add','Delete'}
+      }elseif($line -match '^\*\*\* Move to: (.+)$' -and $targets.Count){$targets.Add($Matches[1]);$changed=$true}
+      elseif($targets.Count -and $line -match '^[+-]'){$changed=$true}
+    }
+  }
+  function WrappedMechanisms([string]$code,[string]$cwd){
+    if(-not $code -or $code -notmatch '(?i)(?:CURRENT|EVENTS)\.md|Test-(?:Workspace|ChangedPaths|WorkflowClosure|WorkspaceConsistency|SkillRegistry|ModelRoutingCoverage)\.ps1|apply_patch|spawn_agent|followup_task'){return}
+    foreach($wrapped in @(WrappedCommands $code $cwd -ForMechanisms)){ShellMechanisms $wrapped.command $wrapped.cwd}
+    if(-not $code -or $code -notmatch 'apply_patch|spawn_agent|followup_task'){return}
+    $pattern='(?s)//[^\r\n]*|/\*.*?\*/|/(?:\\.|[^/\\\r\n\[]|\[(?:\\.|[^\]\\])*\])+/[dgimsuvy]*|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|`(?:\\.|[^`\\])*`|[a-zA-Z_$][\w$]*|=>|&&|\|\||[^\s]'
+    $tokens=@([regex]::Matches($code,$pattern)|Where-Object {$_.Value -notmatch '^//|^/\*'}|ForEach-Object {$_.Value})
+    $depth=0;$unsafeStatement=$false
+    for($j=0;$j -lt $tokens.Count;$j++){
+      $token=$tokens[$j]
+      if($depth -eq 0 -and ($token -in 'return','throw' -or ($token -eq 'exit' -and $j+1 -lt $tokens.Count -and $tokens[$j+1] -eq '('))){break}
+      if($depth -eq 0 -and $token -eq ';'){$unsafeStatement=$false}
+      if($depth -eq 0 -and $token -in 'if','for','while','switch','function','=>','&&','||','?','throw'){$unsafeStatement=$true}
+      if($token -eq '{'){$depth++;continue};if($token -eq '}'){$depth=[Math]::Max(0,$depth-1);continue}
+      if($depth -ne 0 -or $unsafeStatement -or $j+5 -ge $tokens.Count -or $token -ne 'tools' -or $tokens[$j+1] -ne '.' -or $tokens[$j+3] -ne '('){continue}
+      if($tokens[$j+2] -eq 'apply_patch' -and $tokens[$j+4] -match '^["''`]' -and $tokens[$j+5] -eq ')'){
+        $literal=DecodeJsString $tokens[$j+4];if($null -ne $literal){PatchMechanisms $literal};$j+=5
+      }elseif($tokens[$j+2] -in 'spawn_agent','followup_task' -and $tokens[$j+4] -eq '{'){
+        $end=$j+5;$objectDepth=1
+        while($end -lt $tokens.Count -and $objectDepth){if($tokens[$end] -eq '{'){$objectDepth++};if($tokens[$end] -eq '}'){$objectDepth--};$end++}
+        if($objectDepth -eq 0 -and $end -lt $tokens.Count -and $tokens[$end] -eq ')'){'agent_dispatch'}
+        $j=$end
+      }
+    }
+  }
+  function ToolMechanisms($p,[string]$cwd){
+    $name=T $p name
+    if($name -match '^(?:(?:functions|collaboration)\.)?(?:spawn_agent|followup_task)$'){'agent_dispatch';return}
+    $raw=$p.arguments;if($null -eq $raw){$raw=$p.input}
+    if($name -in 'apply_patch','functions.apply_patch'){if($raw -is [string]){PatchMechanisms $raw};return}
+    if($name -in 'exec','functions.exec'){if($raw -is [string]){WrappedMechanisms $raw $cwd};return}
+    if($name -notin 'exec_command','functions.exec_command','shell_command','functions.shell_command','shell','functions.shell'){return}
+    try {if($raw -is [string]){$argsObject=$raw|ConvertFrom-Json -ErrorAction Stop}else{$argsObject=$raw}}catch{return}
+    if(-not $argsObject){return}
+    $workdir=T $argsObject workdir;if(-not $workdir){$workdir=T $argsObject cwd};if(-not $workdir){$workdir=$cwd}
+    $command=$argsObject.cmd;if($null -eq $command){$command=$argsObject.command}
+    if($command -is [string]){ShellMechanisms $command $workdir}
+    elseif($command -is [array] -and $command.Count -ge 3){
+      for($i=1;$i -lt $command.Count-1;$i++){if($command[$i] -in '-c','-lc','-Command','-command'){ShellMechanisms ([string]$command[$i+1]) $workdir;break}}
+    }
+  }
   function ReadEvents($file,$resume=$null,[bool]$legacyReader=$false,$sourceCost=$null){
     $events=[Collections.Generic.List[object]]::new()
-    $reader=$null;$sid=$null;$lineNo=0;$turn=$null;$cwd=$null;$fileExcludeSkills=$false;$pendingUsage=$null
+    $reader=$null;$sid=$null;$lineNo=0;$turn=$null;$cwd=$null;$fileExcludeSkills=$false;$fileExcludeMechanisms=$false;$pendingUsage=$null
     $mo='unknown';$ef='unknown';$fileScope='task'
     $offset=0L;$completeLine=0L;$prefixHash='';$checkpoint=$null;$canAppend=-not $legacyReader
     if($null -eq $sourceCost){$sourceCost=[AiUsageSourceCostV1]::new()}
@@ -1040,7 +1193,7 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
       $offset=[long]$resume.offset;$completeLine=[long]$resume.lineNumber;$prefixHash=[string]$resume.prefixHash
       $sid=$resume.context.sid;$turn=$resume.context.turn;$cwd=$resume.context.cwd
       $mo=$resume.context.mo;$ef=$resume.context.ef;$fileScope=$resume.context.fileScope
-      $fileExcludeSkills=$resume.context.fileExcludeSkills;$pendingUsage=$resume.context.pendingUsage
+      $fileExcludeSkills=$resume.context.fileExcludeSkills;$fileExcludeMechanisms=[bool]$resume.context.fileExcludeMechanisms;$pendingUsage=$resume.context.pendingUsage
     }
     try {
       if($legacyReader){$reader=[AiUsageJsonLineReaderV1]::new($file.FullName,$sourceCost)}
@@ -1050,7 +1203,7 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
         # A valid final JSON object without a newline still contributes today,
         # but the next run must parse that physical line again from its start.
         if(-not $legacyReader -and -not $reader.LastLineTerminated){
-          $checkpoint=[pscustomobject][ordered]@{sid=$sid;turn=$turn;cwd=$cwd;mo=$mo;ef=$ef;fileScope=$fileScope;fileExcludeSkills=$fileExcludeSkills;pendingUsage=$pendingUsage}
+          $checkpoint=[pscustomobject][ordered]@{sid=$sid;turn=$turn;cwd=$cwd;mo=$mo;ef=$ef;fileScope=$fileScope;fileExcludeSkills=$fileExcludeSkills;fileExcludeMechanisms=$fileExcludeMechanisms;pendingUsage=$pendingUsage}
         }
         try {$x=$line|ConvertFrom-Json -EA Stop}catch{continue}
         $p=$x.payload;$kind=T $p type;if(!$kind){$kind=T $x type}
@@ -1061,12 +1214,15 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
           # id is the actual thread; session_id can name its parent task.
           $sid=T $p id;if(!$sid){$sid=T $p session_id};$turn=$null;$cwd=T $p cwd;$pendingUsage=$null
           if(AutoReviewSession $p){$fileScope='auto_review'}
-          if(ExcludeSkillSession $p){$fileExcludeSkills=$true};continue
+          if(ExcludeSkillSession $p){$fileExcludeSkills=$true}
+          if(ExcludeMechanismSession $p){$fileExcludeMechanisms=$true;MechanismExclusion $events $sid $lineNo}
+          continue
         }
         if((T $x type) -eq 'turn_context'){
           $turn=T $p turn_id;if(T $p cwd){$cwd=T $p cwd}
           if(T $p model){$mo=T $p model}
           $effort=T $p effort;if(!$effort){$effort=T $p reasoning_effort};if($effort){$ef=$effort}
+          if((ExcludeMechanismSession $p) -or $mo -eq 'codex-auto-review'){$fileExcludeMechanisms=$true;MechanismExclusion $events $sid $lineNo}
           continue
         }
         if($kind -eq 'thread_settings_applied'){
@@ -1082,6 +1238,12 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
             try {$at=ParseTimestamp $x.timestamp}catch{continue}
             foreach($skill in @(ToolSkillReads $p $cwd)){
               $events.Add([pscustomobject][ordered]@{s=$session;a=$at.ToUniversalTime().ToString('o');i=$lineNo;k='skill_read';turn=$callTurn;skill=$skill.skill;source=$skill.source})
+            }
+          }
+          if(-not $fileExcludeMechanisms -and $session -and $callTurn){
+            try {$at=ParseTimestamp $x.timestamp}catch{continue}
+            foreach($mechanism in @(ToolMechanisms $p $cwd)){
+              $events.Add([pscustomobject][ordered]@{s=$session;a=$at.ToUniversalTime().ToString('o');i=$lineNo;k='mechanism_action';turn=$callTurn;mc=$mechanism})
             }
           }
           continue
@@ -1129,7 +1291,7 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
         }
       }
       if($canAppend){
-        if($null -eq $checkpoint){$checkpoint=[pscustomobject][ordered]@{sid=$sid;turn=$turn;cwd=$cwd;mo=$mo;ef=$ef;fileScope=$fileScope;fileExcludeSkills=$fileExcludeSkills;pendingUsage=$pendingUsage}}
+        if($null -eq $checkpoint){$checkpoint=[pscustomobject][ordered]@{sid=$sid;turn=$turn;cwd=$cwd;mo=$mo;ef=$ef;fileScope=$fileScope;fileExcludeSkills=$fileExcludeSkills;fileExcludeMechanisms=$fileExcludeMechanisms;pendingUsage=$pendingUsage}}
         $prefixHash=$reader.VerifiedPrefixHash($file.FullName)
         $offset=$reader.CompleteOffset;$completeLine=$reader.CompleteLineNumber;$observedLength=$reader.SnapshotLength
       }
@@ -1137,7 +1299,8 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
     # Enumerate explicitly; Windows PowerShell can serialize an empty List as {}.
     $projected=[Collections.Generic.List[object]]::new()
     foreach($event in $events){
-      if($event.k -ne 'skill_read' -and $fileScope -eq 'auto_review'){$event.sc='auto_review'}
+      if($event.k -eq 'mechanism_action' -and $fileExcludeMechanisms){continue}
+      if($event.k -notin 'skill_read','mechanism_action','mechanism_exclusion' -and $fileScope -eq 'auto_review'){$event.sc='auto_review'}
       if($event.k -ne 'skill_read' -or -not $fileExcludeSkills){$projected.Add($event)}
     }
     [pscustomobject]@{events=$projected.ToArray();canAppend=$canAppend;offset=$offset;lineNumber=$completeLine;observedLength=$observedLength;prefixHash=$prefixHash;context=$checkpoint}
@@ -1149,7 +1312,7 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
     $parseTokens=$null;$parseErrors=$null
     $ast=[System.Management.Automation.Language.Parser]::ParseInput($SourceText,[ref]$parseTokens,[ref]$parseErrors)
     if($parseErrors.Count){throw 'Cannot fingerprint an invalid generator'}
-    $names=@('T','N','ParseTimestamp','Seconds','UsageVector','PathKey','ExcludeSkillSession','AutoReviewSession','LiteralValue','NormalizeSkillPath','SkillIdentity','ShellSkillReads','DecodeJsString','WrappedCommands','ToolSkillReads','ReadEvents','ReadAppendState','SaveAppendState')
+    $names=@('T','N','ParseTimestamp','Seconds','UsageVector','PathKey','ExcludeSkillSession','AutoReviewSession','ExcludeMechanismSession','MechanismExclusion','LiteralValue','NormalizeSkillPath','SkillIdentity','ShellSkillReads','DecodeJsString','WrappedCommands','ToolSkillReads','MechanismFile','SafeMechanismCommand','ShellMechanisms','PatchMechanisms','WrappedMechanisms','ToolMechanisms','ReadEvents','ReadAppendState','SaveAppendState')
     $parts=@(foreach($name in $names){
       $fn=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
       if(-not $fn){throw 'Missing event parser function'}
@@ -1333,8 +1496,10 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
   # Keep this validation/projection outside the source parser fingerprint: no
   # extraction rule changes, and old source-less events must remain readable.
   function ReadStoredEvents($stored){
-    if($stored.version -ne $cacheVersion -or $stored.parser -notin $compatibleParsers -or
+    $legacy=$cacheVersion -eq 8 -and $stored.version -eq 7 -and [AiUsageEventOpsV1]::LegacyVersion7([string]$stored.parser)
+    if((-not $legacy -and ($stored.version -ne $cacheVersion -or $stored.parser -notin $compatibleParsers)) -or
       $null -eq $stored.PSObject.Properties['events'] -or $null -eq $stored.events){throw 'Incompatible stored events'}
+    if($legacy -and @($stored.events|Where-Object {$_.k -in 'mechanism_action','mechanism_exclusion'}).Count){throw 'Legacy history has no mechanism coverage'}
     if($stored -is [AiUsageNativeDocumentV1]){$stored.events}
     else{[AiUsageEventOpsV1]::Validate([object[]]@($stored.events))}
   }
@@ -1443,10 +1608,8 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
   $compatibleParsers=@($parserFingerprint)
   # This exact native probe is verified equivalent to the previous extractor.
   # An arbitrary later edit must not inherit compatibility with source-less data.
-  if($parserFingerprint -eq 'c1af871d0807f9d76bad2f167c8968534ed2b5917780ac308d76850ad7674402'){
-    $compatibleParsers+='b2b4a86b04ab35da054fc8617660c1a167b6e9c829e1367214cfd9fece4ef71b'
-    $compatibleParsers+='68ac2fa58e2e35096bc8b696abe8429a54faf7e17a579f8eb7bf99f457b13fbd'
-  }
+  # v7 source-less history is read only by the exact LegacyVersion7 allowlist.
+  # Available logs are re-extracted as v8; no old speed cache claims coverage.
   # Older caches lack actual attribution or per-response consumption records.
   # They must be rebuilt from read-only source logs, never migrated hot.
   $old=@()
@@ -1624,10 +1787,26 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
   $skills=[ordered]@{metric='skill_instruction_reads';timeZone='Asia/Shanghai';asOf=$endDay;scope='main_sessions';windows=[ordered]@{days7=[ordered]@{start=$start7;end=$endDay};days30=[ordered]@{start=$start30;end=$endDay}};rows=$skillRows;activitySchema=1;activity=@($skillActivity|Sort-Object date,skill,source,task,turn);metadataSchema=1;metadataAsOf=(Day ([DateTimeOffset]::UtcNow));metadata=$metadata.rows}
   $skills.inventorySchema=1;$skills.inventoryAsOf=Day ([DateTimeOffset]::UtcNow)
   $skills.inventoryScope='known_local_skill_roots';$skills.inventory=$metadata.inventory
+  $mechanismEvents=[AiUsageEventOpsV1]::MechanismEvents($allEvents)
+  $excludedMechanismSessions=@{}
+  foreach($event in $mechanismEvents){if($event.k -eq 'mechanism_exclusion'){$excludedMechanismSessions[$event.s]=$true}}
+  $mechanismActivity=[Collections.Generic.List[object]]::new();$mechanismDays=@{};$mechanismTaskIds=@{};$mechanismTurnIds=@{}
+  foreach($event in $mechanismEvents){
+    if($event.k -ne 'mechanism_action' -or $excludedMechanismSessions.ContainsKey($event.s)){continue}
+    $date=Day (ParseTimestamp $event.a);if($date -gt $endDay){continue}
+    $turnKey=$event.s+'|'+$event.turn
+    $dayKey=$turnKey+'|'+$event.mc+'|'+$date
+    if($mechanismDays.ContainsKey($dayKey)){continue};$mechanismDays[$dayKey]=$true
+    if(-not $mechanismTaskIds.ContainsKey($event.s)){$mechanismTaskIds[$event.s]=$mechanismTaskIds.Count+1}
+    if(-not $mechanismTurnIds.ContainsKey($turnKey)){$mechanismTurnIds[$turnKey]=$mechanismTurnIds.Count+1}
+    $mechanismActivity.Add([ordered]@{date=$date;mechanism=$event.mc;task=$mechanismTaskIds[$event.s];turn=$mechanismTurnIds[$turnKey]})
+  }
+  $mechanisms=[ordered]@{schema=1;metric='mechanism_observed_actions';timeZone='Asia/Shanghai';asOf=$endDay;scope='main_sessions';coverage='available_source_logs_only';activity=@($mechanismActivity|Sort-Object date,mechanism,task,turn)}
+  MarkPhase 'mechanisms'
   $month=([DateTimeOffset]::UtcNow.ToOffset($tz)).ToString('yyyy-MM')
   $now=([DateTimeOffset]::UtcNow.ToOffset($tz)).ToString('yyyy-MM-dd HH:mm')
   $historyStats=[ordered]@{schema=1;retainedFiles=$retainedFiles;recoveredFiles=$recoveredFiles;skippedCaches=$skippedCaches;startDate=$historyStart}
-  $data=[ordered]@{schema=2;usageScopeSchema=1;skills=$skills;generated=$now;month=$month;usage=@($usage.Values);tasks=@($tasks.Values);compactions=@($compact.Values);duplicates=$dupes;refresh=[ordered]@{files=$files.Count;reused=$reused;reparsed=$reparsed;appended=$appended;appendBytesParsed=$appendBytesParsed;parsedBytes=$sourceCost.parsedBytes;prefixBytesVerified=$sourceCost.prefixBytesVerified;rawBytesRead=$sourceCost.rawBytesRead;migrated=$migrated;sourceBytes=$sourceBytes;sourceBytesRead=$sourceBytesRead;cacheBytesRead=$cacheBytesRead;cacheBytes=$cacheBytes;elapsedMs=$generationTimer.ElapsedMilliseconds;skillMetadata=$metadata.cost;supplementalTokenRequests=$supplementalRequests;supplementalTokens=$supplementalTokens;history=$historyStats}}
+  $data=[ordered]@{schema=2;usageScopeSchema=1;skills=$skills;mechanisms=$mechanisms;generated=$now;month=$month;usage=@($usage.Values);tasks=@($tasks.Values);compactions=@($compact.Values);duplicates=$dupes;refresh=[ordered]@{files=$files.Count;reused=$reused;reparsed=$reparsed;appended=$appended;appendBytesParsed=$appendBytesParsed;parsedBytes=$sourceCost.parsedBytes;prefixBytesVerified=$sourceCost.prefixBytesVerified;rawBytesRead=$sourceCost.rawBytesRead;migrated=$migrated;sourceBytes=$sourceBytes;sourceBytesRead=$sourceBytesRead;cacheBytesRead=$cacheBytesRead;cacheBytes=$cacheBytes;elapsedMs=$generationTimer.ElapsedMilliseconds;skillMetadata=$metadata.cost;supplementalTokenRequests=$supplementalRequests;supplementalTokens=$supplementalTokens;history=$historyStats}}
   MarkPhase 'prepareOutput'
   $data.refresh.historyWritesReused=$historyReuse.files
   $data.refresh.coveredRecordsReleased=$coveredRecordsReleased

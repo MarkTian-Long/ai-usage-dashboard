@@ -18,12 +18,17 @@ let loadPromise = null, viewMemory = {}, prefsMemory = {};
 const VIEW_KEY = 'codexDashboardView';
 const PREF_KEY = 'codexPrefs';
 const SKILL_SOURCES = { personal: '个人', workspace: '工作区', system: '系统', plugin: '插件', unknown: '未知' };
+// dashboard-mechanism-contract-v1: observed main-session actions are not success or effectiveness.
+const MECHANISMS = { checkpoint_read: '长任务状态读取', checkpoint_write: '长任务状态更新',
+  event_read: '关键事件读取', event_write: '关键事件更新', agent_dispatch: '代理派发请求', validation_run: '工作区校验请求' };
 const DATE_PRESETS = ['today', 'days7', 'days30', 'month', 'all', 'custom'];
 const USAGE_SCOPES = { task: '任务用量（含子代理）', auto_review: '自动安全审查', all: '全部 Token' };
 let usageScopePreference = 'task';
 const SKILL_PRESETS = DATE_PRESETS;
-const SKILL_OBSERVATIONS = ['all', 'active', 'unobserved', 'currentUnread', 'notFound', 'ambiguous', 'single', 'unknown', 'duplicate'];
-const SKILL_SORTS = ['reads', 'readsAsc', 'tasks', 'recent', 'name'];
+const SKILL_OBSERVATIONS = ['all', 'active', 'unobserved', 'review'];
+const SKILL_OBSERVATION_LABELS = { active: '本期有读取', unobserved: '本期未观测', review: '需要复核' };
+const SKILL_SORTS = ['reads', 'readsAsc', 'tasks', 'tasksAsc', 'recent', 'recentAsc', 'name', 'nameDesc'];
+const SKILL_SCOPES = { inventory: '当前 Skill', history: '历史读取', combined: '合并对照' };
 const SKILL_CATEGORIES = [
   { id: 'product', label: '产品与规划', pattern: /^(pm-|product|prd)|产品|需求|规划/i },
   { id: 'analysis', label: '数据与分析', pattern: /data|analytics|数据|分析|kpi|metric|dashboard|spreadsheet|图表|报表|sql/i },
@@ -37,7 +42,8 @@ const SKILL_WORKFLOWS = [
   { id: 'prd', label: '产品需求讨论', skills: ['workspace|pm-advisory-board'] }
 ];
 const BUNDLE_KEY = 'codexSkillBundlesV1';
-let skillView = { preset: 'days30', start: '', end: '', search: '', source: 'all', scope: 'history', category: 'all', observation: 'all', sort: 'reads' };
+let skillView = { preset: 'days30', start: '', end: '', search: '', source: 'all', scope: 'inventory', category: 'all', observation: 'all', sort: 'reads' };
+let mechanismView = { preset: 'days30', start: '', end: '' };
 let skillSelected = new Set(), skillBundles = [];
 let skillBundleIndex = -1;
 let skillTrendState = null;
@@ -98,10 +104,16 @@ function usageRangeError(data, start, end) {
   return '';
 }
 function opts(id, field, keep = '') {
-  const values = [...new Set(scopeRows([...D.usage, ...D.tasks, ...D.compactions], usageScope()).map(row => row[field]).filter(Boolean))].sort();
+  let candidates = scopeRows([...D.usage, ...D.tasks, ...D.compactions], usageScope());
+  if (field === 'effort' && q('#model').value) candidates = candidates.filter(row => row.model === q('#model').value);
+  const start = q('#start').value, end = q('#end').value;
+  const current = usageRangeError(D, start, end) ? candidates : candidates.filter(row => taskDate(row) >= start && taskDate(row) <= end);
+  const available = new Set(current.map(row => row[field]).filter(Boolean));
+  // Keep an explicit valid selection even when this period has no observations.
+  const values = [...new Set([...available, ...(keep && candidates.some(row => row[field] === keep) ? [keep] : [])])].sort();
   const element = q(id);
   element.innerHTML = '<option value="">' + (field === 'model' ? '全部模型' : '全部推理强度') + '</option>' + values.map(value =>
-    '<option value="' + Esc(value) + '">' + Esc(value) + '</option>').join('');
+    '<option value="' + Esc(value) + '">' + Esc(value) + (available.has(value) ? '' : '（本期无记录）') + '</option>').join('');
   element.value = values.includes(keep) ? keep : '';
 }
 function reconcileUsageDimensions(model, effort) {
@@ -329,12 +341,18 @@ function skillDateRange(skills, view) {
 }
 function restoreSkillView(saved = {}) {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
+  // The old observation duplicated the source filter. Preserve its meaning on reload.
+  if (saved.observation === 'unknown') saved = { ...saved, source: 'unknown', observation: 'all' };
+  if (saved.observation === 'currentUnread') saved = { ...saved, scope: hasSkillInventory() ? 'inventory' : 'history', observation: hasSkillInventory() ? 'unobserved' : 'all' };
+  if (saved.observation === 'single') saved = { ...saved, observation: 'active', sort: 'readsAsc' };
+  if (saved.observation === 'notFound') saved = { ...saved, observation: 'review', scope: saved.scope === 'inventory' && hasSkillInventory() ? 'combined' : saved.scope };
+  if (['ambiguous', 'duplicate'].includes(saved.observation)) saved = { ...saved, observation: 'review' };
   skillView = {
     preset: SKILL_PRESETS.includes(saved.preset) ? saved.preset : 'days30',
     start: typeof saved.start === 'string' ? saved.start : '', end: typeof saved.end === 'string' ? saved.end : '',
     search: typeof saved.search === 'string' ? saved.search.slice(0, 160) : '',
     source: saved.source === 'all' || Object.prototype.hasOwnProperty.call(SKILL_SOURCES, saved.source) ? saved.source : 'all',
-    scope: ['history', 'inventory', 'combined'].includes(saved.scope) ? saved.scope : 'history',
+    scope: Object.prototype.hasOwnProperty.call(SKILL_SCOPES, saved.scope) ? saved.scope : 'inventory',
     category: saved.category === 'all' || saved.category === 'other' || SKILL_CATEGORIES.some(row => row.id === saved.category) ? saved.category : 'all',
     observation: SKILL_OBSERVATIONS.includes(saved.observation) ? saved.observation : 'all',
     sort: SKILL_SORTS.includes(saved.sort) ? saved.sort : 'reads'
@@ -344,6 +362,44 @@ function restoreSkillView(saved = {}) {
     q('#skill' + key[0].toUpperCase() + key.slice(1)).value = skillView[key];
   }
   q('#skillStart').max = q('#skillEnd').max = D.skills?.asOf || '';
+  syncSkillFilterControls();
+}
+function syncSkillFilterControls() {
+  q('#skillCustomDates').classList.toggle('hidden', skillView.preset !== 'custom');
+  const sortColumn = skillView.sort.startsWith('tasks') ? 'tasks' : skillView.sort.startsWith('recent') ? 'recent' : skillView.sort.startsWith('name') ? 'name' : 'reads';
+  const ascending = skillView.sort.endsWith('Asc') || skillView.sort === 'name';
+  q('#skillMobileSort').value = sortColumn;
+  q('#skillSortDirection').textContent = ascending ? '升序 ↑' : '降序 ↓';
+  q('#skillSortDirection').setAttribute('aria-label', ascending ? '切换为降序' : '切换为升序');
+  qa('[data-skill-scope]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.skillScope === skillView.scope));
+    button.disabled = !hasSkillActivity() || (button.dataset.skillScope !== 'history' && !hasSkillInventory());
+  });
+  const selected = [];
+  if (skillView.source !== 'all') selected.push('来源：' + SKILL_SOURCES[skillView.source]);
+  if (skillView.category !== 'all') selected.push('用途：' + (SKILL_CATEGORIES.find(row => row.id === skillView.category)?.label || '其他 / 待分类'));
+  if (skillView.observation !== 'all') selected.push('观察项：' + SKILL_OBSERVATION_LABELS[skillView.observation]);
+  q('#skillMoreCount').textContent = selected.length ? ' · ' + selected.length : '';
+  q('#skillActiveFilters').innerHTML = selected.map(label => '<span class="skill-filter-tag">' + Esc(label) + '</span>').join('');
+  q('#skillActiveFilters').classList.toggle('hidden', selected.length === 0);
+}
+function chooseSkillScope(scope) {
+  if (!Object.prototype.hasOwnProperty.call(SKILL_SCOPES, scope) || (scope !== 'history' && !hasSkillInventory())) return;
+  q('#skillScope').value = scope; changeSkillFilters();
+}
+function chooseSkillSort(column) {
+  const sorts = { name: ['name', 'nameDesc'], reads: ['reads', 'readsAsc'], tasks: ['tasks', 'tasksAsc'], recent: ['recent', 'recentAsc'] };
+  if (!Object.prototype.hasOwnProperty.call(sorts, column)) return;
+  const pair = sorts[column];
+  q('#skillSort').value = skillView.sort === pair[0] ? pair[1] : pair[0];
+  changeSkillFilters();
+}
+function skillSortHeader(label, column) {
+  const states = { name: { name: 'ascending', nameDesc: 'descending' }, reads: { reads: 'descending', readsAsc: 'ascending' },
+    tasks: { tasks: 'descending', tasksAsc: 'ascending' }, recent: { recent: 'descending', recentAsc: 'ascending' } };
+  const direction = states[column][skillView.sort] || 'none';
+  return '<th scope="col" aria-sort="' + direction + '"><button type="button" class="skill-sort-button" data-skill-sort="' + column
+    + '">' + label + '<span aria-hidden="true">' + ({ ascending: '↑', descending: '↓', none: '↕' })[direction] + '</span></button></th>';
 }
 function changeSkillFilters(dateChanged = false) {
   if (dateChanged) q('#skillPreset').value = 'custom';
@@ -360,7 +416,7 @@ function changeSkillFilters(dateChanged = false) {
   q('#skillExportState').textContent = '';
   saveView(); renderSkills();
 }
-function resetSkillFilters() { restoreSkillView(); q('#skillExportState').textContent = ''; saveView(); renderSkills(); }
+function resetSkillFilters() { restoreSkillView(); q('#skillMoreFilters').open = false; q('#skillExportState').textContent = ''; saveView(); renderSkills(); }
 function skillRangeError(skills, filters) {
   if (!calendarDate(filters.start) || !calendarDate(filters.end)) return '请选择完整、有效的开始和结束日期。';
   if (filters.start > filters.end) return '开始日期晚于结束日期，请调整 Skill 筛选。';
@@ -402,12 +458,13 @@ function buildSkillReport(skills, filters) {
     const current = currentSkillMetadata(entry || metadata.get(skillKey(row)));
     const directoryState = hasSkillInventory(skills) ? entry ? 'current' : 'not_found' : 'unknown';
     const category = skillCategory({ ...row, ...current });
-    const matches = { all: true, active: readTurns > 0, unobserved: Boolean(row.lastObservedDate) && readTurns === 0, single: readTurns === 1, unknown: row.source === 'unknown', duplicate,
-      currentUnread: directoryState === 'current' && readTurns === 0, notFound: directoryState === 'not_found', ambiguous: entry?.status === 'ambiguous' || (entry?.copies || 0) > 1 };
+    const matches = { all: true, active: readTurns > 0, unobserved: readTurns === 0,
+      review: duplicate || entry?.status === 'ambiguous' || (entry?.copies || 0) > 1 || directoryState === 'not_found' || row.source === 'unknown' };
     if (query && ![row.skill, current.currentName, current.currentDescription, current.currentDescriptionZh].join('\n').toLowerCase().includes(query)
       || filters.source !== 'all' && row.source !== filters.source || filters.category !== 'all' && filters.category !== category || !matches[filters.observation]) continue;
     const observations = [!row.lastObservedDate ? '截至所选日未观测到读取' : readTurns === 0 ? '本期未观测' : readTurns === 1 ? '本期仅 1 轮' : '本期有读取'];
     if (row.source === 'unknown') observations.push('来源待确认');
+    if (directoryState === 'not_found') observations.push('当前未找到定义');
     if (duplicate) observations.push('同名多处 · 待复核');
     if (entry?.copies > 1) observations.push('当前定义 ' + entry.copies + ' 份 · 待复核');
     if (entry?.status === 'ambiguous') observations.push('说明冲突 · 待复核');
@@ -417,7 +474,10 @@ function buildSkillReport(skills, filters) {
   const sorts = {
     reads: (a, b) => b.readTurns - a.readTurns || byName(a, b), readsAsc: (a, b) => a.readTurns - b.readTurns || byName(a, b),
     tasks: (a, b) => b.mainTasks - a.mainTasks || b.readTurns - a.readTurns || byName(a, b),
-    recent: (a, b) => (b.lastObservedDate || '').localeCompare(a.lastObservedDate || '') || byName(a, b), name: byName
+    tasksAsc: (a, b) => a.mainTasks - b.mainTasks || a.readTurns - b.readTurns || byName(a, b),
+    recent: (a, b) => (b.lastObservedDate || '').localeCompare(a.lastObservedDate || '') || byName(a, b),
+    recentAsc: (a, b) => (a.lastObservedDate || '9999').localeCompare(b.lastObservedDate || '9999') || byName(a, b),
+    name: byName, nameDesc: (a, b) => -byName(a, b)
   };
   rows.sort(sorts[filters.sort] || byName);
   const selected = new Set(rows.map(skillKey)), turns = new Set(), tasks = new Set(), dailyTurns = new Map();
@@ -513,10 +573,10 @@ function renderSkillTrend(report) {
 }
 function renderSkills() {
   const available = hasSkillActivity();
-  qa('#skillPreset,#skillStart,#skillEnd,#skillSearch,#skillSource,#skillScope,#skillCategory,#skillObservation,#skillSort,#skillReset').forEach(element => { element.disabled = !available; });
+  qa('#skillPreset,#skillStart,#skillEnd,#skillSearch,#skillSource,#skillScope,#skillCategory,#skillObservation,#skillSort,#skillMobileSort,#skillSortDirection,#skillReset').forEach(element => { element.disabled = !available; });
   q('#skillScope').disabled = !available || !hasSkillInventory();
   if (!hasSkillInventory() && skillView.scope !== 'history') { skillView.scope = 'history'; q('#skillScope').value = 'history'; }
-  if (!hasSkillInventory() && ['currentUnread', 'notFound', 'ambiguous'].includes(skillView.observation)) { skillView.observation = 'all'; q('#skillObservation').value = 'all'; }
+  syncSkillFilterControls();
   q('#skillCards').classList.toggle('hidden', !available); q('#skillCharts').classList.toggle('hidden', !available);
   q('#skillExport').disabled = !available;
   q('#skillLegacyNotice').classList.toggle('hidden', available || !D.skills);
@@ -527,9 +587,9 @@ function renderSkills() {
     ? '简介来自当前本地说明（' + D.skills.metadataAsOf + '），不是历史版本，不改变历史读取计数。匹配的英文简介默认显示本地中文释义，展开可对照原文；无匹配时显示原文。中文释义不是 Skill 源文件内容。'
     : '当前快照暂无本地简介，可立即刷新获取；历史读取统计仍按原口径展示。';
   if (!available) { q('#skillFilterMessage').textContent = '新版历史活动尚不可用，筛选与导出已停用。'; renderLegacySkills(); renderSkillComposer(); return; }
-  q('#skillRange').textContent = '快照截至 ' + D.skills.asOf + '（Asia/Shanghai） · 当前范围：' + (skillView.start || '—') + ' 至 ' + (skillView.end || '—') + '（含首尾） · 不受 Token 筛选影响。';
+  q('#skillRange').textContent = SKILL_SCOPES[skillView.scope] + ' · 读取范围：' + (skillView.start || '—') + ' 至 ' + (skillView.end || '—') + '（Asia/Shanghai，含首尾） · 不受 Token 筛选影响。';
   const error = skillRangeError(D.skills, skillView);
-  q('#skillFilterMessage').textContent = error || (hasSkillInventory() ? '默认近 30 天；重置筛选恢复全部来源、全部观察项。卡片、图表和清单均跟随当前 Skill 筛选，与 Token / 请求独立。' : '此快照没有当前目录数据；可继续查看历史读取，刷新后使用目录范围与相关观察项。');
+  q('#skillFilterMessage').textContent = error || (hasSkillInventory() ? '重置恢复当前 Skill、近 30 天和全部条件；点击表头可排序。' : '此快照没有当前目录数据；可继续查看历史读取，刷新后使用目录范围与相关观察项。');
   if (error) {
     q('#skillExport').disabled = true; q('#skillCards').classList.add('hidden'); q('#skillCharts').classList.add('hidden');
     q('#skillTable').classList.add('hidden'); q('#skillRows').innerHTML = ''; q('#skillEmpty').classList.remove('hidden'); q('#skillEmpty').textContent = error; renderSkillComposer(); return;
@@ -541,7 +601,9 @@ function renderSkills() {
   ]);
   renderSkillTrend(report);
   bars(report.sources.map(row => ({ name: SKILL_SOURCES[row.source], share: 100 * row.activeSkills / (sum.activeSkills || 1), label: row.activeSkills + ' 项' })), '#skillSources');
-  q('#skillTableHead').innerHTML = '<tr><th scope="col">Skill</th><th scope="col">来源</th><th scope="col">当前目录</th><th scope="col">用途候选</th><th scope="col">本期读取轮次</th><th scope="col">主任务（会话）</th><th scope="col">最近观测日期</th><th scope="col">观察提示</th></tr>';
+  q('#skillTableHead').innerHTML = '<tr>' + skillSortHeader('Skill', 'name') + '<th scope="col">来源</th><th scope="col">当前目录</th><th scope="col">用途候选</th>'
+    + skillSortHeader('本期读取轮次', 'reads') + skillSortHeader('主任务（会话）', 'tasks') + skillSortHeader('最近观测日期', 'recent') + '<th scope="col">观察提示</th></tr>';
+  qa('[data-skill-sort]').forEach(button => button.onclick = () => chooseSkillSort(button.dataset.skillSort));
   q('#skillSummary').textContent = '显示 ' + report.rows.length + ' 项 · 本期有读取 ' + sum.activeSkills + ' 项 · 非完整安装清单；历史截至所选结束日';
   q('#skillTable').classList.toggle('hidden', !report.rows.length); q('#skillEmpty').classList.toggle('hidden', Boolean(report.rows.length));
   q('#skillEmpty').textContent = D.skills.activity.length ? '当前筛选没有匹配的 Skill。可选择全部来源、全部观察项，或重置 Skill 筛选。' : '没有可识别的 Skill 说明读取历史；不代表未使用 Skill，也无法判断已安装清单。';
@@ -665,6 +727,78 @@ function exportSkillAudit() {
     q('#skillExportState').textContent = '已导出当前筛选的审计快照，仅包含汇总数据。';
   } catch (error) { q('#skillExportState').textContent = '导出失败：' + failureMessage(error); }
 }
+function mechanismDateRange(mechanisms, view) {
+  if (!mechanisms || view.preset === 'custom') return { start: view.start, end: view.end };
+  const first = mechanisms.activity.reduce((date, row) => row.date < date ? row.date : date, mechanisms.asOf);
+  return presetDateRange(mechanisms.asOf, view.preset, first, view);
+}
+function restoreMechanismView(saved = {}) {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
+  mechanismView = { preset: DATE_PRESETS.includes(saved.preset) ? saved.preset : 'days30',
+    start: typeof saved.start === 'string' ? saved.start : '', end: typeof saved.end === 'string' ? saved.end : '' };
+  Object.assign(mechanismView, mechanismDateRange(D.mechanisms, mechanismView));
+  for (const key of ['preset', 'start', 'end']) q('#mechanism' + key[0].toUpperCase() + key.slice(1)).value = mechanismView[key];
+  q('#mechanismStart').max = q('#mechanismEnd').max = D.mechanisms?.asOf || '';
+}
+function changeMechanismFilters(dateChanged = false) {
+  if (dateChanged) q('#mechanismPreset').value = 'custom';
+  mechanismView = { preset: q('#mechanismPreset').value, start: q('#mechanismStart').value, end: q('#mechanismEnd').value };
+  if (mechanismView.preset !== 'custom') {
+    Object.assign(mechanismView, mechanismDateRange(D.mechanisms, mechanismView));
+    q('#mechanismStart').value = mechanismView.start; q('#mechanismEnd').value = mechanismView.end;
+  }
+  saveView(); renderMechanisms();
+}
+function resetMechanismFilters() { restoreMechanismView(); saveView(); renderMechanisms(); }
+function mechanismRangeError(mechanisms, filters) {
+  if (!calendarDate(filters.start) || !calendarDate(filters.end)) return '请选择完整、有效的开始和结束日期。';
+  if (filters.start > filters.end) return '开始日期晚于结束日期，请调整机制筛选。';
+  if (filters.end > mechanisms.asOf) return '结束日期不能晚于快照截至日 ' + mechanisms.asOf + '。';
+  return '';
+}
+// Only aggregate counts leave this function; source task/turn aliases are never rendered.
+function buildMechanismReport(mechanisms, filters) {
+  const rows = new Map(Object.entries(MECHANISMS).map(([mechanism, label]) => [mechanism,
+    { mechanism, label, observedTurns: 0, tasks: new Set(), lastObservedDate: '' }]));
+  const actions = new Set(), turns = new Set(), tasks = new Set();
+  for (const event of mechanisms.activity) {
+    if (event.date < filters.start || event.date > filters.end) continue;
+    const row = rows.get(event.mechanism), turnKey = event.task + '\u0000' + event.turn;
+    const actionKey = turnKey + '\u0000' + event.mechanism;
+    if (!actions.has(actionKey)) { row.observedTurns++; actions.add(actionKey); }
+    row.tasks.add(event.task); tasks.add(event.task); turns.add(turnKey);
+    if (event.date > row.lastObservedDate) row.lastObservedDate = event.date;
+  }
+  return { start: filters.start, end: filters.end, summary: { observedTurns: turns.size, mainTasks: tasks.size },
+    rows: [...rows.values()].map(row => ({ mechanism: row.mechanism, label: row.label, observedTurns: row.observedTurns,
+      mainTasks: row.tasks.size, lastObservedDate: row.lastObservedDate })) };
+}
+function renderMechanisms() {
+  const available = Boolean(D.mechanisms);
+  qa('#mechanismPreset,#mechanismStart,#mechanismEnd,#mechanismReset').forEach(element => { element.disabled = !available; });
+  q('#mechanismCards').classList.add('hidden'); q('#mechanismTable').classList.add('hidden');
+  q('#mechanismEmpty').classList.remove('hidden');
+  q('#mechanismRange').textContent = available ? '快照截至 ' + D.mechanisms.asOf + '（Asia/Shanghai） · 当前范围：'
+    + (calendarDate(mechanismView.start) ? mechanismView.start : '—') + ' 至 ' + (calendarDate(mechanismView.end) ? mechanismView.end : '—')
+    + '（含首尾） · 不受 Token / Skill 筛选影响。' : '';
+  q('#mechanismFilterMessage').textContent = '默认近 30 天；重置筛选只恢复本页日期。历史覆盖未知，未观测不能解释为未使用。';
+  if (!available) {
+    q('#mechanismRows').innerHTML = ''; q('#mechanismCards').innerHTML = ''; q('#mechanismSummary').textContent = '';
+    q('#mechanismEmpty').textContent = '当前快照未提供，刷新后可见。不能按零次解读。'; return;
+  }
+  const error = mechanismRangeError(D.mechanisms, mechanismView);
+  if (error) { q('#mechanismRows').innerHTML = ''; q('#mechanismEmpty').textContent = error; q('#mechanismFilterMessage').textContent = error; return; }
+  const report = buildMechanismReport(D.mechanisms, mechanismView), sum = report.summary;
+  cards('#mechanismCards', [['包含动作的轮次', sum.observedTurns, '跨动作类别取并集'], ['涉及主任务', sum.mainTasks, '各行主任务不相加']]);
+  q('#mechanismCards').classList.remove('hidden'); q('#mechanismTable').classList.remove('hidden');
+  q('#mechanismEmpty').classList.toggle('hidden', sum.observedTurns > 0);
+  q('#mechanismEmpty').textContent = '本期未观测，不代表未使用。旧精简历史或当前可用日志可能没有覆盖这些动作。';
+  q('#mechanismSummary').textContent = '六类可观测动作 · 各行分别去重，不是成功次数或有效率。';
+  q('#mechanismRows').innerHTML = report.rows.map(row => '<tr data-mechanism="' + row.mechanism + '"><th scope="row">' + Esc(row.label)
+    + '</th><td class="mechanism-count" data-label="观测轮次">' + row.observedTurns.toLocaleString('zh-CN')
+    + '</td><td class="mechanism-count" data-label="涉及主任务">' + row.mainTasks.toLocaleString('zh-CN')
+    + '</td><td class="mechanism-date">' + Esc(row.lastObservedDate || '—') + '</td></tr>').join('');
+}
 function render() {
   const start = q('#start').value, end = q('#end').value, rangeError = usageRangeError(D, start, end);
   if (!rangeError) {
@@ -672,6 +806,7 @@ function render() {
     renderEfficiency(filter(D.tasks, taskDate), filter(D.compactions));
   }
   renderSkills();
+  renderMechanisms();
   q('#rangeSummary').textContent = rangeError || '默认本月（自然月初至快照截至日）；重置筛选恢复' + (hasUsageScopes() ? '任务用量、' : '') + '全部模型、全部推理强度。当前范围：' + start + ' 至 ' + end + '（含首尾） · Token 与请求共享筛选。';
   q('#usageScopeNote').textContent = hasUsageScopes()
     ? '当前统计：' + USAGE_SCOPES[usageScope()] + '。模型占比按原始 Token 计算，不代表官方套餐额度占比。'
@@ -710,19 +845,22 @@ function saveView() {
     rangePreset: q('#usagePreset').value, usageScope: usageScopePreference,
     effort: q('#effort').value, metric: q('#metric').value,
     skills: { ...skillView },
+    mechanisms: { ...mechanismView },
     page: q('.tab[aria-selected=true]').dataset.page };
   writeStorage('sessionStorage', VIEW_KEY, viewMemory);
 }
 function selectPage(page) {
-  if (!['token', 'eff', 'skill'].includes(page)) page = 'token';
+  if (!['token', 'eff', 'skill', 'mechanism'].includes(page)) page = 'token';
+  const independent = page === 'skill' || page === 'mechanism';
   const rangeError = usageRangeError(D, q('#start').value, q('#end').value);
   qa('.tab').forEach(button => button.setAttribute('aria-selected', button.dataset.page === page));
   q('#token').classList.toggle('hidden', page !== 'token' || Boolean(rangeError));
   q('#eff').classList.toggle('hidden', page !== 'eff' || Boolean(rangeError));
-  q('#usageRangeError').classList.toggle('hidden', page === 'skill' || !rangeError);
+  q('#usageRangeError').classList.toggle('hidden', independent || !rangeError);
   q('#usageRangeError').textContent = rangeError;
   q('#skill').classList.toggle('hidden', page !== 'skill');
-  q('#usageFilters').classList.toggle('hidden', page === 'skill');
+  q('#mechanism').classList.toggle('hidden', page !== 'mechanism');
+  q('#usageFilters').classList.toggle('hidden', independent);
   q('#metricBox').classList.toggle('hidden', page !== 'token');
 }
 function validDate(value) { return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value); }
@@ -739,6 +877,7 @@ function restoreView() {
   q('#metric').value = ['total', 'cached', 'fresh', 'output'].includes(view.metric) ? view.metric : 'total';
   selectPage(view.page);
   restoreSkillView(view.skills);
+  restoreMechanismView(view.mechanisms);
 }
 function localDay(date) {
   return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
@@ -747,6 +886,7 @@ function chooseUsageRange(preset) {
   if (preset !== 'custom') {
     const range = usageDateRange(D, preset, undefined, usageScope()); q('#start').value = range.start; q('#end').value = range.end;
   }
+  reconcileUsageDimensions(q('#model').value, q('#effort').value);
   saveView(); render();
 }
 function changeUsageScope() {
@@ -826,7 +966,25 @@ function validateData(data) {
   }
   if (!data.compactions.every(identity)) throw Error('上下文压缩数据格式无效');
   if (Object.prototype.hasOwnProperty.call(data, 'skills')) validateSkills(data.skills);
+  if (Object.prototype.hasOwnProperty.call(data, 'mechanisms')) validateMechanisms(data.mechanisms);
   return data;
+}
+function validateMechanisms(mechanisms) {
+  const fail = () => { throw Error('机制使用数据格式无效'); };
+  const fields = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && Object.keys(value).every(key => keys.includes(key));
+  if (!fields(mechanisms, ['schema', 'metric', 'timeZone', 'asOf', 'scope', 'coverage', 'activity'])
+    || mechanisms.schema !== 1 || mechanisms.metric !== 'mechanism_observed_actions' || mechanisms.timeZone !== 'Asia/Shanghai'
+    || mechanisms.scope !== 'main_sessions' || mechanisms.coverage !== 'available_source_logs_only'
+    || !calendarDate(mechanisms.asOf) || !Array.isArray(mechanisms.activity)) fail();
+  const seen = new Set();
+  for (const row of mechanisms.activity) {
+    if (!fields(row, ['date', 'mechanism', 'task', 'turn']) || !calendarDate(row.date) || row.date > mechanisms.asOf
+      || typeof row.mechanism !== 'string' || !Object.prototype.hasOwnProperty.call(MECHANISMS, row.mechanism)
+      || !Number.isSafeInteger(row.task) || row.task < 1 || !Number.isSafeInteger(row.turn) || row.turn < 1) fail();
+    const key = row.date + '\u0000' + row.mechanism + '\u0000' + row.task + '\u0000' + row.turn;
+    if (seen.has(key)) fail(); seen.add(key);
+  }
 }
 function validateSkills(skills) {
   const fail = () => { throw Error('Skill 说明读取数据格式无效'); };
@@ -993,16 +1151,22 @@ function initialize() {
     .map(row => ({ name: row.name, skills: row.skills.map(item => ({ skill: item.skill, source: item.source })) })) : [];
   q('#skillCategory').innerHTML = '<option value="all">全部用途</option>' + SKILL_CATEGORIES.map(row => '<option value="' + row.id + '">' + row.label + '</option>').join('') + '<option value="other">其他 / 待分类</option>';
   q('#reset').onclick = reset; q('#refresh').onclick = manualRefresh;
-  qa('#start,#end').forEach(element => element.onchange = () => { q('#usagePreset').value = 'custom'; saveView(); render(); });
+  qa('#start,#end').forEach(element => element.onchange = () => { q('#usagePreset').value = 'custom'; chooseUsageRange('custom'); });
   q('#model').onchange = changeUsageModel;
   qa('#effort,#metric').forEach(element => element.onchange = () => { saveView(); render(); });
   q('#usagePreset').onchange = () => chooseUsageRange(q('#usagePreset').value);
   q('#usageScope').onchange = changeUsageScope;
   qa('.tab').forEach(button => button.onclick = () => { selectPage(button.dataset.page); saveView(); });
   qa('#skillPreset,#skillSource,#skillScope,#skillCategory,#skillObservation,#skillSort').forEach(element => element.onchange = () => changeSkillFilters());
+  qa('[data-skill-scope]').forEach(button => button.onclick = () => chooseSkillScope(button.dataset.skillScope));
+  q('#skillMobileSort').onchange = () => { q('#skillSort').value = q('#skillMobileSort').value; changeSkillFilters(); };
+  q('#skillSortDirection').onclick = () => chooseSkillSort(q('#skillMobileSort').value);
   qa('#skillStart,#skillEnd').forEach(element => element.onchange = () => changeSkillFilters(true));
   q('#skillSearch').oninput = () => changeSkillFilters();
   q('#skillReset').onclick = resetSkillFilters; q('#skillExport').onclick = exportSkillAudit;
+  q('#mechanismPreset').onchange = () => changeMechanismFilters();
+  qa('#mechanismStart,#mechanismEnd').forEach(element => element.onchange = () => changeMechanismFilters(true));
+  q('#mechanismReset').onclick = resetMechanismFilters;
   q('#skillChoices').onclick = event => { if (event.target?.id === 'skillClearStale') clearStaleSkills(); };
   q('#skillChoices').onchange = event => {
     const index = Number(event.target?.dataset?.skillIndex), row = availableSkillChoices()[index];
