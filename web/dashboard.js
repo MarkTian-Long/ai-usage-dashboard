@@ -74,9 +74,18 @@ function restoreUsageScope(saved) {
   q('#usageScope').value = hasUsageScopes() ? usageScopePreference : 'all';
 }
 function dateBounds(data, scope = 'all') {
-  const dates = [...scopeRows(data.usage, scope, data).map(row => row.date), ...scopeRows(data.tasks, scope, data).map(taskDate),
-    ...scopeRows(data.compactions, scope, data).map(row => row.date)].filter(Boolean).sort();
-  return { start: dates[0] || '', end: dates.at(-1) || '' };
+  let start = '', end = '';
+  const scoped = hasUsageScopes(data) && scope !== 'all';
+  for (const rows of [data.usage, data.tasks, data.compactions]) {
+    for (const row of rows) {
+      if (scoped && row.scope !== scope) continue;
+      const date = rows === data.tasks ? taskDate(row) : row.date;
+      if (!date) continue;
+      if (!start || date < start) start = date;
+      if (date > end) end = date;
+    }
+  }
+  return { start, end };
 }
 function snapshotDay(data) {
   if (calendarDate(data.skills?.asOf)) return data.skills.asOf;
@@ -95,7 +104,10 @@ function presetDateRange(asOf, preset, firstDate, custom = {}) {
   }
   return { start, end: asOf };
 }
-function usageDateRange(data, preset, custom, scope = 'all') { return presetDateRange(snapshotDay(data), preset, dateBounds(data, scope).start, custom); }
+function usageDateRange(data, preset, custom, scope = 'all') {
+  const firstDate = preset === 'all' ? dateBounds(data, scope).start : '';
+  return presetDateRange(snapshotDay(data), preset, firstDate, custom);
+}
 function defaultRange(data) { return usageDateRange(data, 'month'); }
 function usageRangeError(data, start, end) {
   if (!calendarDate(start) || !calendarDate(end)) return '请选择完整、有效的开始和结束日期。';
@@ -104,13 +116,24 @@ function usageRangeError(data, start, end) {
   return '';
 }
 function opts(id, field, keep = '') {
-  let candidates = scopeRows([...D.usage, ...D.tasks, ...D.compactions], usageScope());
-  if (field === 'effort' && q('#model').value) candidates = candidates.filter(row => row.model === q('#model').value);
+  const scope = usageScope(), model = field === 'effort' ? q('#model').value : '';
   const start = q('#start').value, end = q('#end').value;
-  const current = usageRangeError(D, start, end) ? candidates : candidates.filter(row => taskDate(row) >= start && taskDate(row) <= end);
-  const available = new Set(current.map(row => row[field]).filter(Boolean));
+  const invalidRange = Boolean(usageRangeError(D, start, end)), available = new Set();
+  let keepExists = false;
+  for (const rows of [D.usage, D.tasks, D.compactions]) {
+    for (const row of rows) {
+      if ((scope !== 'all' && row.scope !== scope) || (model && row.model !== model)) continue;
+      const value = row[field];
+      if (!value) continue;
+      if (value === keep) keepExists = true;
+      const date = taskDate(row);
+      if (invalidRange || (date >= start && date <= end)) available.add(value);
+    }
+  }
   // Keep an explicit valid selection even when this period has no observations.
-  const values = [...new Set([...available, ...(keep && candidates.some(row => row[field] === keep) ? [keep] : [])])].sort();
+  const values = [...available];
+  if (keepExists && !available.has(keep)) values.push(keep);
+  values.sort();
   const element = q(id);
   element.innerHTML = '<option value="">' + (field === 'model' ? '全部模型' : '全部推理强度') + '</option>' + values.map(value =>
     '<option value="' + Esc(value) + '">' + Esc(value) + (available.has(value) ? '' : '（本期无记录）') + '</option>').join('');
@@ -118,9 +141,6 @@ function opts(id, field, keep = '') {
 }
 function reconcileUsageDimensions(model, effort) {
   opts('#model', 'model', model); opts('#effort', 'effort', effort);
-  const selectedModel = q('#model').value, selectedEffort = q('#effort').value;
-  if (selectedModel && selectedEffort && !scopeRows([...D.usage, ...D.tasks, ...D.compactions], usageScope())
-    .some(row => row.model === selectedModel && row.effort === selectedEffort)) q('#effort').value = '';
 }
 function filter(rows, getDate = row => row.date) {
   const start = q('#start').value || ds, end = q('#end').value || de;
@@ -802,8 +822,9 @@ function renderMechanisms() {
 function render() {
   const start = q('#start').value, end = q('#end').value, rangeError = usageRangeError(D, start, end);
   if (!rangeError) {
-    renderTokens(filter(U), filter(D.tasks, taskDate));
-    renderEfficiency(filter(D.tasks, taskDate), filter(D.compactions));
+    const tasks = filter(D.tasks, taskDate);
+    renderTokens(filter(U), tasks);
+    renderEfficiency(tasks, filter(D.compactions));
   }
   renderSkills();
   renderMechanisms();
@@ -890,9 +911,7 @@ function chooseUsageRange(preset) {
   saveView(); render();
 }
 function changeUsageScope() {
-  const model = q('#model').value, effort = q('#effort').value;
   restoreUsageScope(q('#usageScope').value);
-  reconcileUsageDimensions(model, effort);
   chooseUsageRange(q('#usagePreset').value);
 }
 function changeUsageModel() {
