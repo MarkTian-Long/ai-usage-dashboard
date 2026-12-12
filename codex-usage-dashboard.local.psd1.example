@@ -6,4 +6,7 @@
     # Useful when scheduled tasks do not inherit a terminal's PowerShell 7 PATH.
     # Missing paths fall back to pwsh on PATH, then Windows PowerShell.
     PowerShellPath = ''
+    # Optional DSH totals. Specify both absolute local paths (Node.js 24+).
+    # DshSessionRoot = 'C:\path\to\.dsh\sessions'
+    # DshNodePath = 'C:\path\to\node.exe'
 }

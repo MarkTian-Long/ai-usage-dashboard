@@ -2,7 +2,19 @@
 
 [中文](README.md) | [English](README.en.md)
 
-AI 使用看板，当前数据来源为 Codex。在 Windows 本地只读扫描 Codex JSONL，在 `http://127.0.0.1:8765/` 展示 Token、任务、压缩统计、Skill 说明读取与机制动作观测。Skill 指标仅从工具调用中识别读取 `SKILL.md` 的命令，不代表实际调用或任务成功。它不读取认证文件、不上传数据，不保存或显示会话正文、完整工具参数或工具输出；用户名和本机绝对路径不明文保存或显示。续读所需的工作目录等上下文仅由当前 Windows 用户的 DPAPI 加密保存在本机。
+AI 使用看板支持 Codex 和可选的 DSH。在 Windows 本地只读扫描 Codex JSONL，在 `http://127.0.0.1:8765/` 展示 Token、任务、压缩统计、Skill 说明读取与机制动作观测。Skill 指标仅从工具调用中识别读取 `SKILL.md` 的命令，不代表实际调用或任务成功。它不读取认证文件、不上传数据，不保存或显示会话正文、完整工具参数或工具输出；用户名和本机绝对路径不明文保存或显示。续读所需的工作目录等上下文仅由当前 Windows 用户的 DPAPI 加密保存在本机。
+
+## 跨工具统计
+
+在“跨工具统计 · Codex + DSH”中可按日期查看合计或单个工具。合计视图显示每日用量和各工具占比。单独选择 DSH 或 Codex 后，“全部历史”从该工具首条可见记录开始，可查看单日峰值、日均、会话均值和缓存读取占输入的比例。日均只计有记录的日期。切换趋势指标只改变图表。
+
+前四个页签仍展示 Codex。跨工具统计取 Codex 任务用量（含普通子代理），排除自动安全审查。DSH 取所选目录现存的 v4 会话和子代理，按上海日期汇总。只合计已观测 Token，分词、日志覆盖、价格和额度规则可能不同。没有记录的日期不能推断用量为零。来源不完整时不展示两种工具的占比。
+
+在本机未跟踪的 codex-usage-dashboard.local.psd1 中保留 SourceRoot，按示例添加 DshSessionRoot 与 DshNodePath，分别指向本地 DSH 的 sessions 目录和支持 Zstandard 的 Node.js 24+ 可执行文件。刷新时只在 Codex 来源与配置相同时运行 tools/dsh-usage.cjs。移除两个可选项后再刷新即可停止读取。无需新增常驻服务。
+
+DSH 逐帧读取 .zstd，只计 assistant/message.data.usage，避免重复计入流式块。继承会话排除创建前的前缀，同一会话相同序号去重。输入含缓存读取和写入，总量为输入加输出。记录数不能代替请求成功数。没有保存标题、原始标识、提示词、响应或工具参数。匿名会话编号仅在本次快照中有效。DSH 每次刷新按现存文件重算，不合并 Codex 留存库。源文件移除会缩短可见历史。缺少来源、损坏、未知格式或部分读取时查看页面提示。单文件上限 128 MiB，单帧解压上限 64 MiB。
+
+遇到写入未完成的压缩帧，会跳过所属文件并提示部分读取，写入完成后可重新刷新。Codex 留存统计按小批量并行读取和校验，按清单顺序合并与去重。缓存和留存文件格式不变。
 
 ## 仓库边界
 
@@ -89,6 +101,8 @@ Skill 页签提供去重总览、每日趋势、来源分布和审计明细；�
 
 ```powershell
 node .\tests\Test-Frontend.cjs
+node .\tests\Test-DshUsage.cjs
+node .\tests\Test-SourceView.cjs
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Mechanisms.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Generator.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-TokenAttribution.ps1

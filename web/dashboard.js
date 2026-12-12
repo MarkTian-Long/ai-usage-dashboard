@@ -74,9 +74,18 @@ function restoreUsageScope(saved) {
   q('#usageScope').value = hasUsageScopes() ? usageScopePreference : 'all';
 }
 function dateBounds(data, scope = 'all') {
-  const dates = [...scopeRows(data.usage, scope, data).map(row => row.date), ...scopeRows(data.tasks, scope, data).map(taskDate),
-    ...scopeRows(data.compactions, scope, data).map(row => row.date)].filter(Boolean).sort();
-  return { start: dates[0] || '', end: dates.at(-1) || '' };
+  let start = '', end = '';
+  const scoped = hasUsageScopes(data) && scope !== 'all';
+  for (const rows of [data.usage, data.tasks, data.compactions]) {
+    for (const row of rows) {
+      if (scoped && row.scope !== scope) continue;
+      const date = rows === data.tasks ? taskDate(row) : row.date;
+      if (!date) continue;
+      if (!start || date < start) start = date;
+      if (date > end) end = date;
+    }
+  }
+  return { start, end };
 }
 function snapshotDay(data) {
   if (calendarDate(data.skills?.asOf)) return data.skills.asOf;
@@ -95,7 +104,10 @@ function presetDateRange(asOf, preset, firstDate, custom = {}) {
   }
   return { start, end: asOf };
 }
-function usageDateRange(data, preset, custom, scope = 'all') { return presetDateRange(snapshotDay(data), preset, dateBounds(data, scope).start, custom); }
+function usageDateRange(data, preset, custom, scope = 'all') {
+  const firstDate = preset === 'all' ? dateBounds(data, scope).start : '';
+  return presetDateRange(snapshotDay(data), preset, firstDate, custom);
+}
 function defaultRange(data) { return usageDateRange(data, 'month'); }
 function usageRangeError(data, start, end) {
   if (!calendarDate(start) || !calendarDate(end)) return '请选择完整、有效的开始和结束日期。';
@@ -104,13 +116,24 @@ function usageRangeError(data, start, end) {
   return '';
 }
 function opts(id, field, keep = '') {
-  let candidates = scopeRows([...D.usage, ...D.tasks, ...D.compactions], usageScope());
-  if (field === 'effort' && q('#model').value) candidates = candidates.filter(row => row.model === q('#model').value);
+  const scope = usageScope(), model = field === 'effort' ? q('#model').value : '';
   const start = q('#start').value, end = q('#end').value;
-  const current = usageRangeError(D, start, end) ? candidates : candidates.filter(row => taskDate(row) >= start && taskDate(row) <= end);
-  const available = new Set(current.map(row => row[field]).filter(Boolean));
+  const invalidRange = Boolean(usageRangeError(D, start, end)), available = new Set();
+  let keepExists = false;
+  for (const rows of [D.usage, D.tasks, D.compactions]) {
+    for (const row of rows) {
+      if ((scope !== 'all' && row.scope !== scope) || (model && row.model !== model)) continue;
+      const value = row[field];
+      if (!value) continue;
+      if (value === keep) keepExists = true;
+      const date = taskDate(row);
+      if (invalidRange || (date >= start && date <= end)) available.add(value);
+    }
+  }
   // Keep an explicit valid selection even when this period has no observations.
-  const values = [...new Set([...available, ...(keep && candidates.some(row => row[field] === keep) ? [keep] : [])])].sort();
+  const values = [...available];
+  if (keepExists && !available.has(keep)) values.push(keep);
+  values.sort();
   const element = q(id);
   element.innerHTML = '<option value="">' + (field === 'model' ? '全部模型' : '全部推理强度') + '</option>' + values.map(value =>
     '<option value="' + Esc(value) + '">' + Esc(value) + (available.has(value) ? '' : '（本期无记录）') + '</option>').join('');
@@ -118,9 +141,6 @@ function opts(id, field, keep = '') {
 }
 function reconcileUsageDimensions(model, effort) {
   opts('#model', 'model', model); opts('#effort', 'effort', effort);
-  const selectedModel = q('#model').value, selectedEffort = q('#effort').value;
-  if (selectedModel && selectedEffort && !scopeRows([...D.usage, ...D.tasks, ...D.compactions], usageScope())
-    .some(row => row.model === selectedModel && row.effort === selectedEffort)) q('#effort').value = '';
 }
 function filter(rows, getDate = row => row.date) {
   const start = q('#start').value || ds, end = q('#end').value || de;
@@ -352,7 +372,7 @@ function restoreSkillView(saved = {}) {
     start: typeof saved.start === 'string' ? saved.start : '', end: typeof saved.end === 'string' ? saved.end : '',
     search: typeof saved.search === 'string' ? saved.search.slice(0, 160) : '',
     source: saved.source === 'all' || Object.prototype.hasOwnProperty.call(SKILL_SOURCES, saved.source) ? saved.source : 'all',
-    scope: Object.prototype.hasOwnProperty.call(SKILL_SCOPES, saved.scope) ? saved.scope : 'inventory',
+    scope: !hasSkillInventory() ? 'history' : Object.prototype.hasOwnProperty.call(SKILL_SCOPES, saved.scope) ? saved.scope : 'inventory',
     category: saved.category === 'all' || saved.category === 'other' || SKILL_CATEGORIES.some(row => row.id === saved.category) ? saved.category : 'all',
     observation: SKILL_OBSERVATIONS.includes(saved.observation) ? saved.observation : 'all',
     sort: SKILL_SORTS.includes(saved.sort) ? saved.sort : 'reads'
@@ -799,14 +819,187 @@ function renderMechanisms() {
     + '</td><td class="mechanism-count" data-label="涉及主任务">' + row.mainTasks.toLocaleString('zh-CN')
     + '</td><td class="mechanism-date">' + Esc(row.lastObservedDate || '—') + '</td></tr>').join('');
 }
-function render() {
+// Cross-tool scope is independent of the Codex model, effort and review filters.
+const SOURCE_NAMES = { codex: 'Codex', dsh: 'DSH' };
+const SOURCE_METRICS = { total: '总量', input: '输入（含缓存）', cached: '其中缓存读取', output: '输出' };
+let sourceView = { preset: 'month', start: '', end: '', mode: 'all', metric: 'total' };
+
+function validateDsh(dsh, asOf) {
+  const fail = () => { throw Error('DSH 用量数据格式无效，未更新快照'); };
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (!dsh || dsh.schema !== 1 || !['ok', 'partial', 'empty', 'unavailable'].includes(dsh.status)
+    || !count(dsh.files) || !count(dsh.skipped) || !Array.isArray(dsh.rows)
+    || (['empty', 'unavailable'].includes(dsh.status) && dsh.rows.length)
+    || (dsh.status === 'ok' && (!dsh.rows.length || dsh.skipped))) fail();
+  const keys = new Set();
+  for (const row of dsh.rows) {
+    if (!row || !calendarDate(row.date) || row.date > asOf || !count(row.session) || !row.session
+      || !count(row.requests) || !row.requests || !Object.keys(SOURCE_METRICS).every(k => count(row[k]))
+      || row.cached > row.input || row.total !== row.input + row.output) fail();
+    const key = row.date + '/' + row.session;
+    if (keys.has(key)) fail();
+    keys.add(key);
+  }
+}
+function restoreSourceView(saved = {}) {
+  const view = saved && typeof saved === 'object' ? saved : {};
+  const preset = DATE_PRESETS.includes(view.preset) ? view.preset : 'month';
+  const mode = ['codex', 'dsh'].includes(view.mode) ? view.mode : 'all';
+  const asOf = snapshotDay(D);
+  let first = asOf;
+  if (preset === 'all') {
+    if (mode !== 'dsh' && hasUsageScopes()) for (const row of D.usage) if (row.scope === 'task' && row.date < first) first = row.date;
+    if (mode !== 'codex') for (const row of D.dsh?.rows || []) if (row.date < first) first = row.date;
+  }
+  const custom = { start: calendarDate(view.start) ? view.start : '', end: calendarDate(view.end) ? view.end : '' };
+  sourceView = { preset, ...presetDateRange(asOf, preset, first, custom),
+    mode,
+    metric: Object.hasOwn(SOURCE_METRICS, view.metric) ? view.metric : 'total' };
+  for (const [field, value] of Object.entries(sourceView)) q('#source' + field[0].toUpperCase() + field.slice(1)).value = value;
+  q('#sourceStart').max = q('#sourceEnd').max = asOf;
+}
+function sourceChange(dateChanged = false) {
+  restoreSourceView({ preset: dateChanged ? 'custom' : q('#sourcePreset').value,
+    start: q('#sourceStart').value, end: q('#sourceEnd').value, mode: q('#sourceMode').value, metric: q('#sourceMetric').value });
+  saveView(); renderSources();
+}
+function buildSourceReport(data, view) {
+  const sources = view.mode === 'all' ? ['codex', 'dsh'] : [view.mode];
+  const days = new Map();
+  const fields = Object.keys(SOURCE_METRICS);
+  const blank = () => ({ total: 0, input: 0, cached: 0, output: 0 });
+  const sum = blank(), parts = [];
+  const add = (a, b) => Number.isSafeInteger(a + b) ? a + b : NaN;
+  for (const id of sources) {
+    const codex = id === 'codex', dsh = data.dsh;
+    let note = '';
+    if (codex && !hasUsageScopes(data)) note = '旧快照未区分自动安全审查，已排除 Codex。';
+    if (!codex) {
+      if (!dsh) note = '快照未提供 DSH 数据。请检查来源配置，旧快照可尝试刷新。';
+      else if (dsh.status === 'unavailable') note = 'DSH 来源不可用。';
+      else if (dsh.status === 'empty') note = 'DSH 未发现可用的 usage 记录。';
+      else if (dsh.status === 'partial') note = 'DSH 仅覆盖部分记录，跳过 ' + dsh.skipped + ' 项。';
+    }
+    const rows = codex ? hasUsageScopes(data) ? data.usage : [] : dsh?.rows || [];
+    const stats = blank(), totalsByDay = new Map(), sessions = new Set();
+    let requests = 0;
+    for (const row of rows) {
+      if (codex && row.scope !== 'task' || row.date < view.start || row.date > view.end) continue;
+      if (!days.has(row.date)) days.set(row.date, {});
+      const day = days.get(row.date);
+      day[id] = add(day[id] ?? 0, row[view.metric]);
+      totalsByDay.set(row.date, add(totalsByDay.get(row.date) ?? 0, row.total));
+      sessions.add(row.session);
+      if (!codex) requests = add(requests, row.requests);
+      for (const key of fields) stats[key] = add(stats[key], row[key]);
+    }
+    if (totalsByDay.size) for (const key of fields) sum[key] = add(sum[key], stats[key]);
+    else if (!note) note = SOURCE_NAMES[id] + ' 所选期间无可观测记录。';
+    if (!Number.isSafeInteger(requests)) return { error: 'DSH 记录条数超出可精确统计范围，请缩短日期范围。' };
+    const bounds = [...totalsByDay.keys()].sort();
+    let peakDate = bounds[0];
+    for (const d of bounds) if (totalsByDay.get(d) > totalsByDay.get(peakDate)) peakDate = d;
+    parts.push({ id, note, stats: bounds.length ? stats : null, count: bounds.length, first: bounds[0], last: bounds.at(-1),
+      peakDate, peak: totalsByDay.get(peakDate), requests, sessions: sessions.size });
+  }
+  if (!fields.every(k => Number.isSafeInteger(sum[k]))) return { error: '用量超出可精确统计范围，请缩短日期范围。' };
+  const overlap = [...days.values()].filter(day => day.codex != null && day.dsh != null).length;
+  return { parts, days, overlap, sum: days.size ? sum : null };
+}
+function sourceNumber(n) { return n == null ? '—' : n.toLocaleString('zh-CN'); }
+function sourceKey(id) { return '<span class="source-label source-' + id + '">' + SOURCE_NAMES[id] + '</span>'; }
+function renderSourceTrend(report) {
+  const { start, end, metric } = sourceView, { days, parts } = report;
+  q('#sourceTitle').textContent = '每日 Token · ' + SOURCE_METRICS[metric];
+  q('#sourceLegend').innerHTML = parts.map(p => sourceKey(p.id)).join('') + '<span>虚线表示无记录</span>';
+  const values = [...days].sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, day]) => [date, Object.values(day).reduce((a, b) => a + b, 0)]);
+  const trend = calendarTrend(values, start, end), el = q('#sourceTrend');
+  const peak = Math.ceil(values.reduce((m, v) => Math.max(m, v[1]), 1) / 4) * 4;
+  q('#sourceScale').innerHTML = days.size ? [4, 3, 2, 1, 0].map(n => '<span>' + F(peak / 4 * n) + '</span>').join('') : '';
+  const readout = q('#sourceReadout');
+  axis('#sourceFirst', '#sourceLast', [start, end]);
+  el.classList.toggle('usage-sparse', trend.sparse);
+  el.classList.toggle('usage-dense', trend.span > 60);
+  el.classList.toggle('source-empty', !days.size);
+  if (!days.size) {
+    el.innerHTML = '<span class="hint">所选范围没有可观测记录</span>';
+    readout.textContent = '可切换工具或调整日期范围。';
+    return;
+  }
+  const label = date => date + ' · ' + parts.map(({ id }) => SOURCE_NAMES[id] + ' ' + sourceNumber(days.get(date)?.[id])).join(' · ')
+    + (parts.length === 2 && days.has(date) ? ' · 已观测合计 ' + sourceNumber(Object.values(days.get(date)).reduce((a, b) => a + b, 0)) : '');
+  el.innerHTML = trend.points.map(({ date, observed, value }) => {
+    const day = days.get(date), offset = (Date.parse(date) - Date.parse(start)) / 86400000;
+    const pos = trend.sparse ? ' style="left:' + (100 * offset / trend.span) + '%;width:' + (100 / trend.span) + '%"' : '';
+    const stack = parts.map(({ id }) => day?.[id] > 0
+      ? '<i class="source-' + id + '" style="height:' + (day[id] / peak * 100) + '%"></i>' : '').join('');
+    return '<button type="button" class="barcol source-day' + (!observed ? ' usage-day-missing' : !value ? ' usage-day-zero' : '')
+      + '" data-date="' + date + '" aria-current="' + (date === values.at(-1)[0]) + '" aria-label="' + Esc(label(date)) + '"' + pos + '>' + stack + '</button>';
+  }).join('');
+  readout.textContent = label(values.at(-1)[0]);
+  el.onfocusin = el.onclick = el.onpointerover = event => {
+    const button = event.target?.closest?.('.source-day');
+    if (!button || button.getAttribute('aria-current') === 'true') return;
+    el.querySelector('[aria-current=true]')?.setAttribute('aria-current', 'false');
+    button.setAttribute('aria-current', 'true');
+    readout.textContent = label(button.dataset.date);
+  };
+}
+function renderSources() {
+  const { start, end, mode } = sourceView;
+  const error = usageRangeError(D, start, end);
+  const report = error ? { error } : buildSourceReport(D, sourceView);
+  const note = q('#sourceNote');
+  q('#sourceReport').classList.toggle('hidden', Boolean(report.error));
+  if (report.error) { note.textContent = report.error; return; }
+  const { parts, days, sum, overlap } = report;
+  const warnings = parts.filter(p => p.note).map(p => p.note);
+  const range = start + ' 至 ' + end + ' · ' + days.size + ' 天有记录';
+  note.textContent = range + (mode === 'all' ? ' · 两端均有记录 ' + overlap + ' 天。合计包含仅一端有记录的日期。' : '。')
+    + warnings.join('');
+  const totalLabel = mode === 'all' ? warnings.length ? '已观测合计' : '合计' : SOURCE_NAMES[mode];
+  cards('#sourceCards', Object.entries(SOURCE_METRICS).map(([key, name]) => [
+    key === 'total' ? totalLabel + ' · Token' : name, sum ? F(sum[key]) : '—',
+    sum ? sourceNumber(sum[key]) + ' Token' : '无可观测记录'
+  ]));
+  q('#sourceDetailsTitle').textContent = mode === 'all' ? '分工具用量' : '所选期间 · 用量分析';
+  const compare = parts.length === 2 && sum?.total > 0 && parts.every(p => p.stats && !p.note);
+  const share = p => p.stats.total / sum.total * 100;
+  const split = compare ? '<div class="source-split" aria-hidden="true">' + parts.map(p =>
+    '<i class="source-' + p.id + '" style="width:' + share(p) + '%"></i>').join('') + '</div>' : '';
+  q('#sourceDetails').innerHTML = split + parts.map(p => {
+    const bounds = p.stats ? p.first + (p.last !== p.first ? ' 至 ' + p.last : '') + ' · ' + p.count + ' 天有记录' : '';
+    const extra = p.stats ? ' · ' + sourceNumber(p.sessions) + ' 个会话'
+      + (p.id === 'dsh' ? ' · ' + sourceNumber(p.requests) + ' 条用量记录' : '') : '';
+    const details = !p.stats ? [] : mode === 'all'
+      ? Object.entries(SOURCE_METRICS).map(([key, name]) => [name, sourceNumber(p.stats[key])])
+      : [['单日峰值', sourceNumber(p.peak)], ['峰值日期', p.peakDate],
+         ['有记录日均', sourceNumber(Math.round(p.stats.total / p.count))],
+         ['每会话平均', sourceNumber(Math.round(p.stats.total / p.sessions))],
+         ['缓存读取占输入', p.stats.input ? (100 * p.stats.cached / p.stats.input).toFixed(1) + '%' : '—'],
+         ['输出占总量', p.stats.total ? (100 * p.stats.output / p.stats.total).toFixed(1) + '%' : '—']];
+    return '<section class="source-part"><div class="source-heading">' + sourceKey(p.id)
+      + (compare ? '<strong>占总量 ' + share(p).toFixed(1) + '%</strong>' : '') + '</div>'
+      + '<div class="hint">' + Esc(bounds + extra) + '</div>'
+      + (details.length ? '<dl>' + details.map(([name, value]) =>
+        '<div><dt>' + name + '</dt><dd>' + Esc(value) + '</dd></div>').join('') + '</dl>' : '')
+      + (p.note ? '<div class="source-warning">' + Esc(p.note) + '</div>' : '') + '</section>';
+  }).join('');
+  renderSourceTrend(report);
+}
+
+function render(snapshotChanged = false) {
   const start = q('#start').value, end = q('#end').value, rangeError = usageRangeError(D, start, end);
   if (!rangeError) {
-    renderTokens(filter(U), filter(D.tasks, taskDate));
-    renderEfficiency(filter(D.tasks, taskDate), filter(D.compactions));
+    const tasks = filter(D.tasks, taskDate);
+    renderTokens(filter(U), tasks);
+    renderEfficiency(tasks, filter(D.compactions));
   }
-  renderSkills();
-  renderMechanisms();
+  if (snapshotChanged) {
+    renderSkills();
+    renderMechanisms();
+  }
   q('#rangeSummary').textContent = rangeError || '默认本月（自然月初至快照截至日）；重置筛选恢复' + (hasUsageScopes() ? '任务用量、' : '') + '全部模型、全部推理强度。当前范围：' + start + ' 至 ' + end + '（含首尾） · Token 与请求共享筛选。';
   q('#usageScopeNote').textContent = hasUsageScopes()
     ? '当前统计：' + USAGE_SCOPES[usageScope()] + '。模型占比按原始 Token 计算，不代表官方套餐额度占比。'
@@ -846,12 +1039,13 @@ function saveView() {
     effort: q('#effort').value, metric: q('#metric').value,
     skills: { ...skillView },
     mechanisms: { ...mechanismView },
+    source: { ...sourceView },
     page: q('.tab[aria-selected=true]').dataset.page };
   writeStorage('sessionStorage', VIEW_KEY, viewMemory);
 }
-function selectPage(page) {
-  if (!['token', 'eff', 'skill', 'mechanism'].includes(page)) page = 'token';
-  const independent = page === 'skill' || page === 'mechanism';
+function selectPage(page, draw = true) {
+  if (!['token', 'eff', 'skill', 'mechanism', 'source'].includes(page)) page = 'token';
+  const independent = page === 'skill' || page === 'mechanism' || page === 'source';
   const rangeError = usageRangeError(D, q('#start').value, q('#end').value);
   qa('.tab').forEach(button => button.setAttribute('aria-selected', button.dataset.page === page));
   q('#token').classList.toggle('hidden', page !== 'token' || Boolean(rangeError));
@@ -860,6 +1054,8 @@ function selectPage(page) {
   q('#usageRangeError').textContent = rangeError;
   q('#skill').classList.toggle('hidden', page !== 'skill');
   q('#mechanism').classList.toggle('hidden', page !== 'mechanism');
+  q('#source').classList.toggle('hidden', page !== 'source');
+  if (page === 'source' && draw) renderSources();
   q('#usageFilters').classList.toggle('hidden', independent);
   q('#metricBox').classList.toggle('hidden', page !== 'token');
 }
@@ -875,7 +1071,8 @@ function restoreView() {
   q('#start').max = q('#end').max = snapshotDay(D);
   reconcileUsageDimensions(view.model, view.effort);
   q('#metric').value = ['total', 'cached', 'fresh', 'output'].includes(view.metric) ? view.metric : 'total';
-  selectPage(view.page);
+  restoreSourceView(view.source);
+  selectPage(view.page, false);
   restoreSkillView(view.skills);
   restoreMechanismView(view.mechanisms);
 }
@@ -890,9 +1087,7 @@ function chooseUsageRange(preset) {
   saveView(); render();
 }
 function changeUsageScope() {
-  const model = q('#model').value, effort = q('#effort').value;
   restoreUsageScope(q('#usageScope').value);
-  reconcileUsageDimensions(model, effort);
   chooseUsageRange(q('#usagePreset').value);
 }
 function changeUsageModel() {
@@ -967,6 +1162,7 @@ function validateData(data) {
   if (!data.compactions.every(identity)) throw Error('上下文压缩数据格式无效');
   if (Object.prototype.hasOwnProperty.call(data, 'skills')) validateSkills(data.skills);
   if (Object.prototype.hasOwnProperty.call(data, 'mechanisms')) validateMechanisms(data.mechanisms);
+  if (Object.prototype.hasOwnProperty.call(data, 'dsh')) validateDsh(data.dsh, snapshotDay(data));
   return data;
 }
 function validateMechanisms(mechanisms) {
@@ -1070,7 +1266,7 @@ async function loadData({ expectedUpdated = '', showState = true, knownStatus = 
     // Commit only after data and its version have both been checked.
     D = next; U = D.usage;
     const bounds = dateBounds(D); ds = bounds.start; de = bounds.end;
-    restoreView(); render();
+    restoreView(); render(true);
     lastUpdated = after.updated || '';
     q('#sub').textContent = '本机只读统计 · 数据生成于 ' + (D.generated || '未知时间');
     if (showState) q('#state').textContent = statusMessage(after);
@@ -1167,6 +1363,9 @@ function initialize() {
   q('#mechanismPreset').onchange = () => changeMechanismFilters();
   qa('#mechanismStart,#mechanismEnd').forEach(element => element.onchange = () => changeMechanismFilters(true));
   q('#mechanismReset').onclick = resetMechanismFilters;
+  qa('#sourceMode,#sourceMetric,#sourcePreset').forEach(element => element.onchange = () => sourceChange());
+  qa('#sourceStart,#sourceEnd').forEach(element => element.onchange = () => sourceChange(true));
+  q('#sourceReset').onclick = () => { restoreSourceView(); saveView(); renderSources(); };
   q('#skillChoices').onclick = event => { if (event.target?.id === 'skillClearStale') clearStaleSkills(); };
   q('#skillChoices').onchange = event => {
     const index = Number(event.target?.dataset?.skillIndex), row = availableSkillChoices()[index];

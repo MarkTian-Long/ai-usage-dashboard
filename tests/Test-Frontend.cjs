@@ -289,6 +289,32 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     assert.equal(h.run('JSON.stringify(defaultRange(synthetic))'), '{"start":"2026-09-01","end":"2026-09-28"}');
     assert.equal(h.run('dateBounds({usage:[],tasks:[{startedDate:"2026-07-01"}],compactions:[]}).start'), '2026-07-01');
   });
+  await test('fixed date presets with a known snapshot day never traverse history', () => {
+    const h = harness();
+    const data = { generated: '2026-09-28 12:00' };
+    for (const key of ['usage', 'tasks', 'compactions']) {
+      Object.defineProperty(data, key, { get() { throw Error('Unexpected history read: ' + key); } });
+    }
+    h.data(data);
+    for (const [preset, start] of [['today', '2026-09-28'], ['days7', '2026-09-22'],
+      ['days30', '2026-08-30'], ['month', '2026-09-01']]) {
+      assert.deepEqual(JSON.parse(h.run('JSON.stringify(usageDateRange(synthetic, ' + JSON.stringify(preset) + '))')),
+        { start, end: '2026-09-28' });
+    }
+    assert.equal(h.run('usageDateRange(synthetic, "custom", {start:"2026-04-01", end:"2026-04-02"}).end'), '2026-04-02');
+  });
+  await test('whole history respects usage scope, task start dates, compactions and older undated snapshots', () => {
+    const h = harness(), data = {
+      usageScopeSchema: 1,
+      usage: [{ date: '2026-10-12', scope: 'task' }, { date: '2026-08-02', scope: 'auto_review' }],
+      tasks: [{ date: '2026-11-01', startedDate: '2026-09-21', scope: 'task' }],
+      compactions: [{ date: '2026-11-20', scope: 'task' }]
+    };
+    h.data(data);
+    assert.equal(h.run('JSON.stringify(dateBounds(synthetic, "task"))'), '{"start":"2026-09-21","end":"2026-11-20"}');
+    assert.equal(h.run('usageDateRange(synthetic, "all", {}, "task").end'), '2026-11-20');
+    assert.equal(h.run('usageDateRange(synthetic, "all", {}, "auto_review").start'), '2026-08-02');
+  });
   await test('daily request count includes open tasks and uses start date across midnight', () => {
     const h = harness(); h.data(fixture());
     assert.equal(h.run('JSON.stringify(daily(synthetic.tasks, () => 1, taskDate))'), '[["2026-08-20",3],["2026-09-07",1]]');
@@ -715,6 +741,13 @@ async function test(name, action) { await action(); console.log('PASS ' + name);
     assert.equal(h.elements.get('#skillTable').classList.contains('hidden'), false);
     assert.equal(h.elements.get('#skillEmpty').classList.contains('hidden'), true);
     assert.match(h.elements.get('#skillSummary').textContent, /共 5 个 Skill/);
+  });
+  await test('Token filters do not rebuild independent Skill and mechanism reports', async () => {
+    const h = harness();
+    h.api(url => reply(url.startsWith('/api/status') ? { status: 'ready', updated: 'v1' } : skillFixture()));
+    await h.run('loadData()');
+    h.run('renderSkills = renderMechanisms = () => { throw Error("Unexpected independent render"); }');
+    h.run('chooseUsageRange("days7"); changeUsageModel(); reset()');
   });
   await test('Skill windows ignore Token filters and switching back keeps the filters', async () => {
     const h = harness({ session: JSON.stringify({ start: '2026-08-01', end: '2026-08-31', model: 'a', effort: 'high', metric: 'cached', page: 'token' }) });

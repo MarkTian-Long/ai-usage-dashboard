@@ -506,6 +506,17 @@ try {
   [IO.File]::WriteAllText((Assert-TestPath $jManifestPath), $jCommittedManifest, [Text.UTF8Encoding]::new($false))
   $null = Run '42-valid-structural-history-restored' $j.source $j.output 165 -Retained 1 -Start '2026-08-08'
 
+  # Cross the bounded read batch with a duplicate session and a short final batch.
+  $batches = New-Case '10'
+  foreach ($n in 0..9) {
+    Write-Events (Join-Path $batches.sessions "$n.jsonl") (Basic-Events ("batch-" + ($n % 9)))
+  }
+  $null = Run '43-batch-baseline' $batches.source $batches.output 1485 -Retained 0
+  foreach ($n in 0..9) {
+    Move-TestFile (Join-Path $batches.sessions "$n.jsonl") (Join-Path $batches.root "$n.old")
+  }
+  $null = Run '44-batch-retained' $batches.source $batches.output 1485 -Retained 10 -Start '2026-08-08'
+
   Check 'generator unchanged at completion' (Get-FileHash -LiteralPath $generatorPath -Algorithm SHA256).Hash $generatorHash
 } catch { $failure = $_ }
 

@@ -31,10 +31,11 @@
       </div>
     </header>
     <nav class="tabs" aria-label="统计视图">
-      <button class="tab" data-page="token" aria-selected="true">Token 总览</button>
+      <button class="tab" data-page="token" aria-selected="true">Codex Token 总览</button>
       <button class="tab" data-page="eff" aria-selected="false">请求与效率</button>
       <button class="tab" data-page="skill" aria-selected="false">Skill 说明读取</button>
       <button class="tab" data-page="mechanism" aria-selected="false">机制使用</button>
+      <button class="tab" data-page="source" aria-selected="false">跨工具统计 · Codex + DSH</button>
     </nav>
     <section class="filters" id="usageFilters" aria-label="筛选条件">
       <label class="control">日期范围<select id="usagePreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30">近 30 天</option><option value="month" selected>本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
@@ -220,13 +221,47 @@
         </div>
       </article>
     </section>
+    <section id="source" class="hidden" aria-label="跨工具统计">
+      <section class="filters" id="sourceFilters" aria-label="跨工具独立筛选">
+        <label class="control">工具<select id="sourceMode"><option value="all">Codex + DSH</option><option value="codex">Codex</option><option value="dsh">DSH</option></select></label>
+        <label class="control">日期范围<select id="sourcePreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30">近 30 天</option><option value="month" selected>本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
+        <label class="control">开始日期<input id="sourceStart" type="date"></label>
+        <label class="control">结束日期<input id="sourceEnd" type="date"></label>
+        <label class="control">趋势指标<select id="sourceMetric"><option value="total">总量</option><option value="input">输入</option><option value="cached">缓存读取</option><option value="output">输出</option></select></label>
+        <button class="btn" id="sourceReset">重置筛选</button>
+        <div class="range-tools"><div class="hint" id="sourceNote" role="status"></div></div>
+      </section>
+      <div id="sourceReport">
+        <section class="cards" id="sourceCards" aria-label="所选范围的可观测 Token"></section>
+        <div class="layout">
+          <article class="panel">
+            <h2 id="sourceTitle">每日 Token</h2>
+            <div class="source-key" id="sourceLegend"></div>
+            <div class="source-plot">
+              <div id="sourceScale" aria-hidden="true"></div>
+              <div id="sourceTrend" class="trend usage-calendar" role="group" aria-label="按日期与工具查看 Token"></div>
+              <div class="axis"><span id="sourceFirst"></span><span id="sourceLast"></span></div>
+            </div>
+            <p class="note" id="sourceReadout" aria-live="polite"></p>
+          </article>
+          <article class="panel">
+            <h2 id="sourceDetailsTitle">分工具用量</h2>
+            <div id="sourceDetails"></div>
+          </article>
+        </div>
+      </div>
+      <div class="note source-method">
+        <strong>统计范围</strong> · 按上海日期统计可见记录。Codex 只取任务用量（含普通子代理），排除自动安全审查。DSH 计数来自 usage 记录，不能当作请求成功次数。
+        输入已含缓存，合计只加输入与输出。缺失日期不补零。两端日志覆盖与分词规则可能不同，不能按 Token 直接比较成本或效率。
+      </div>
+    </section>
     <div class="info-modal-backdrop hidden" id="infoModal">
       <section class="info-modal" role="dialog" aria-modal="true" aria-label="统计说明">
         <button type="button" class="info-close">关闭</button>
         <h2>统计说明</h2>
         <h3>数据来源与范围</h3>
         <ul>
-          <li>仅扫描本机 Codex 的会话与归档会话 JSONL。</li>
+          <li>前四页使用本机 Codex 的会话与归档记录。跨工具统计单独汇总 Codex 任务用量与可用的 DSH 用量记录，日期筛选独立。</li>
           <li>原始 JSONL 始终只读，不上传数据。</li>
           <li>Token 与请求日期按 Asia/Shanghai 归属。首次打开默认显示当前统计月和任务用量（含子代理）；可切换自动安全审查或全部 Token。日期、统计范围、模型与推理强度筛选共同作用于 Token 总览和请求与效率。</li>
           <li>自动安全审查是自动授权安全检查，单独归类；普通子代理归入任务用量。各线程的模型与推理强度分别归属，不用父聊天设置覆盖子线程。</li>
@@ -239,7 +274,7 @@
           <li>刷新按源文件长度和最后修改时间复用本地缓存，新增或修改的文件才重新解析。</li>
           <li>页面数据通过本地接口异步加载；后台刷新完成后，已打开页面会自动检测并更新。</li>
           <li>刷新期间继续展示上一版完整数据；仅在新版数据加载成功后显示刷新完成。</li>
-          <li>当前后台维护每分钟检查、每小时汇总，页面每 30 秒检查新版本。增量缓存按文件工作：仍枚举文件信息，仅读取有变化的源文件。</li>
+          <li>后台每分钟检查、每小时汇总，页面每 30 秒检查新版本。Codex 复用文件缓存并核验留存历史。DSH 每次重新汇总现存文件，跳过不完整文件并提示，文件写完后可重新刷新。</li>
         </ul>
         <p id="cacheInfo"></p>
         <h3>计算方式</h3>

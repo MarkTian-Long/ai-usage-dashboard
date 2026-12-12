@@ -229,15 +229,46 @@ public static class AiUsageEventOpsV1 {
         }
     }
     public sealed class RetainedCost { public long bytes; public string earliest; }
-    public static RetainedCost LoadRetained(string path,string expectedHash,string source,string entryParser,string[] compatible,int version,
-            bool legacyNumbers,bool dates,HashSet<string> identities,List<object> all,Hashtable matched,ScriptBlock platformParser,ScriptBlock jsonIdentity) {
+    private sealed class RetainedInput {
+        public long bytes;
+        public string fallback;
+        public AiUsageNativeDocumentV1 native;
+    }
+    // Only immutable inputs run on workers. Keep fallback scripts, identity matching
+    // and the merge on the calling runspace in the original manifest order.
+    private static RetainedInput ReadRetained(string path,string expectedHash,bool legacyNumbers,bool dates) {
         string json=System.IO.File.ReadAllText(path);
         byte[] bytes=Encoding.UTF8.GetBytes(json);string hash;
         using(var sha=System.Security.Cryptography.SHA256.Create())hash=BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
         if(!Equal(hash,expectedHash))Fail("Historical event integrity mismatch");
-        AiUsageNativeDocumentV1 native=null;PSObject stored=null;
-        try{native=AiUsageJsonV1.Parse(json,legacyNumbers,dates);}
-        catch{stored=PSObject.AsPSObject(platformParser.InvokeReturnAsIs(new object[]{json}));}
+        var input=new RetainedInput{bytes=bytes.LongLength};
+        try{input.native=AiUsageJsonV1.Parse(json,legacyNumbers,dates);}
+        catch{input.fallback=json;}
+        return input;
+    }
+    public static RetainedCost LoadRetained(string[] paths,string[] hashes,string source,string[] parsers,string[] compatible,int version,
+            bool legacyNumbers,bool dates,HashSet<string> identities,List<object> all,Hashtable matched,ScriptBlock platformParser,ScriptBlock jsonIdentity) {
+        var result=new RetainedCost();
+        var options=new System.Threading.Tasks.ParallelOptions{MaxDegreeOfParallelism=Math.Min(3,Environment.ProcessorCount)};
+        const int batchSize=8;
+        for(int start=0;start<paths.Length;start+=batchSize) {
+            var batch=new RetainedInput[Math.Min(batchSize,paths.Length-start)];
+            System.Threading.Tasks.Parallel.For(0,batch.Length,options,delegate(int i) {
+                batch[i]=ReadRetained(paths[start+i],hashes[start+i],legacyNumbers,dates);
+            });
+            for(int i=0;i<batch.Length;i++) {
+                string earliest=MergeRetained(batch[i],source,parsers[start+i],compatible,version,identities,all,matched,platformParser,jsonIdentity);
+                result.bytes+=batch[i].bytes;
+                if(!String.IsNullOrEmpty(earliest)&&(result.earliest==null||String.CompareOrdinal(earliest,result.earliest)<0))result.earliest=earliest;
+                batch[i]=null;
+            }
+        }
+        return result;
+    }
+    private static string MergeRetained(RetainedInput inputDoc,string source,string entryParser,string[] compatible,int version,
+            HashSet<string> identities,List<object> all,Hashtable matched,ScriptBlock platformParser,ScriptBlock jsonIdentity) {
+        AiUsageNativeDocumentV1 native=inputDoc.native;
+        PSObject stored=native!=null?null:PSObject.AsPSObject(platformParser.InvokeReturnAsIs(new object[]{inputDoc.fallback}));
         object schema=native!=null?native.schema:Value(stored,"schema");
         object storedVersion=native!=null?native.version:Value(stored,"version");
         object storedSource=native!=null?native.source:Value(stored,"source");
@@ -264,7 +295,7 @@ public static class AiUsageEventOpsV1 {
         }
         string earliest=EarliestUsage(events);
         AddCompactSource(events,true,identities,all,matched,jsonIdentity);
-        return new RetainedCost{bytes=bytes.LongLength,earliest=earliest};
+        return earliest;
     }
 
     public static int ReleaseCoveredRecords(List<object> events, Hashtable matched) {
@@ -1725,14 +1756,14 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
       $recoveredFiles++
     }
   }
-  foreach($entry in @($historyEntries.Values|Sort-Object key)){
-    if($currentKeys.ContainsKey([string]$entry.key)){continue}
+  $retained=@($historyEntries.Values | Where-Object { -not $currentKeys.ContainsKey([string]$_.key) } | Sort-Object key)
+  if($retained.Count){
     try {
-      $path=Join-Path $historyDir ($entry.hash+'.json')
-      $cost=[AiUsageEventOpsV1]::LoadRetained((DiskPath $path),$entry.hash,$sourceKey,$entry.parser,[string[]]$compatibleParsers,$cacheVersion,($PSVersionTable.PSVersion.Major -le 5),($PSVersionTable.PSVersion.Major -ge 6),$eventIdentities,$allEvents,$matchedResponses,
+      $paths=[string[]]@(foreach($entry in $retained){DiskPath ([IO.Path]::Combine($historyDir,($entry.hash+'.json')))})
+      $cost=[AiUsageEventOpsV1]::LoadRetained($paths,[string[]]$retained.hash,$sourceKey,[string[]]$retained.parser,[string[]]$compatibleParsers,$cacheVersion,($PSVersionTable.PSVersion.Major -le 5),($PSVersionTable.PSVersion.Major -ge 6),$eventIdentities,$allEvents,$matchedResponses,
         {param($text) ReadStructuralJson $text}, {param($parts) 'J'+($parts|ConvertTo-Json -Compress)})
     }catch{throw 'Historical statistics are unreadable or require a compatible parser. Restore the original logs or local history backup; the previous dashboard snapshot was kept.'}
-    $historyBytesRead+=$cost.bytes;$retainedFiles++
+    $historyBytesRead+=$cost.bytes;$retainedFiles=$retained.Count
     if($cost.earliest -and (-not $historyStart -or $cost.earliest -lt $historyStart)){$historyStart=$cost.earliest}
   }
   MarkPhase 'historyEvents'
@@ -1807,6 +1838,65 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
   $now=([DateTimeOffset]::UtcNow.ToOffset($tz)).ToString('yyyy-MM-dd HH:mm')
   $historyStats=[ordered]@{schema=1;retainedFiles=$retainedFiles;recoveredFiles=$recoveredFiles;skippedCaches=$skippedCaches;startDate=$historyStart}
   $data=[ordered]@{schema=2;usageScopeSchema=1;skills=$skills;mechanisms=$mechanisms;generated=$now;month=$month;usage=@($usage.Values);tasks=@($tasks.Values);compactions=@($compact.Values);duplicates=$dupes;refresh=[ordered]@{files=$files.Count;reused=$reused;reparsed=$reparsed;appended=$appended;appendBytesParsed=$appendBytesParsed;parsedBytes=$sourceCost.parsedBytes;prefixBytesVerified=$sourceCost.prefixBytesVerified;rawBytesRead=$sourceCost.rawBytesRead;migrated=$migrated;sourceBytes=$sourceBytes;sourceBytesRead=$sourceBytesRead;cacheBytesRead=$cacheBytesRead;cacheBytes=$cacheBytes;elapsedMs=$generationTimer.ElapsedMilliseconds;skillMetadata=$metadata.cost;supplementalTokenRequests=$supplementalRequests;supplementalTokens=$supplementalTokens;history=$historyStats}}
+# Local, opt-in independent adapter. Never load a user's DSH tree for a
+  # different Codex source (e.g. a fixture or a second account).
+  function ReadDshSummary([string]$codexPath,[string]$asOfDay){
+    $cfgPath=Join-Path $PSScriptRoot 'codex-usage-dashboard.local.psd1'
+    if(-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)){return}
+    $unavailable=[ordered]@{schema=1;status='unavailable';files=0;skipped=0;rows=@()}
+    try{
+      $cfg=Import-PowerShellDataFile -LiteralPath $cfgPath
+      if(-not $cfg.DshSessionRoot -or -not $cfg.SourceRoot){return}
+      if([IO.Path]::GetFullPath([string]$cfg.SourceRoot).TrimEnd('\','/') -ne [IO.Path]::GetFullPath($codexPath).TrimEnd('\','/')){return}
+      $sessions=[string]$cfg.DshSessionRoot
+      $nodePath=[string]$cfg.DshNodePath
+      $scriptPath=Join-Path $PSScriptRoot 'tools\dsh-usage.cjs'
+      if($sessions -notmatch '^[a-zA-Z]:[\\/]' -or $sessions -match '[\x00-\x1f"]' -or $nodePath -notmatch '^[a-zA-Z]:[\\/].*[\\/]node[.]exe$'){return $unavailable}
+      if(-not (Test-Path -LiteralPath $scriptPath -PathType Leaf) -or -not (Test-Path -LiteralPath $nodePath -PathType Leaf)){return $unavailable}
+      $proc=New-Object System.Diagnostics.Process
+      try {
+        $proc.StartInfo.FileName=$nodePath
+        $proc.StartInfo.Arguments='--no-warnings "'+$scriptPath+'" "'+$sessions.TrimEnd('\','/')+'" '+$asOfDay
+        $proc.StartInfo.UseShellExecute=$false
+        $proc.StartInfo.CreateNoWindow=$true
+        $proc.StartInfo.RedirectStandardOutput=$true
+        $proc.StartInfo.RedirectStandardError=$true
+        $proc.StartInfo.StandardOutputEncoding=[Text.Encoding]::UTF8
+        if(-not $proc.Start()){return $unavailable}
+        $stdout=$proc.StandardOutput.ReadToEndAsync()
+        $stderr=$proc.StandardError.ReadToEndAsync()
+        if(-not $proc.WaitForExit(60000)){
+          $proc.Kill()
+          return $unavailable
+        }
+        if($proc.ExitCode -ne 0){return $unavailable}
+        $summary=ConvertFrom-Json -InputObject $stdout.Result
+      } finally {$proc.Dispose()}
+      if($summary.schema -ne 1 -or $summary.status -cnotin @('ok','empty','partial','unavailable') -or $summary.rows -isnot [array]){return $unavailable}
+      foreach($v in @($summary.files,$summary.skipped)){
+        if(($v -isnot [long] -and $v -isnot [int]) -or $v -lt 0){return $unavailable}
+      }
+      $safeRows=New-Object 'System.Collections.Generic.List[object]'
+      $unique=@{}
+      foreach($row in $summary.rows){
+        $date=[string]$row.date
+        if($date -notmatch '^\d{4}-\d\d-\d\d$' -or $date -gt $asOfDay){return $unavailable}
+        $null=[datetime]::ParseExact($date,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
+        foreach($v in @($row.session,$row.requests,$row.input,$row.cached,$row.output,$row.total)){
+          if(($v -isnot [long] -and $v -isnot [int]) -or $v -lt 0 -or $v -gt 9007199254740991){return $unavailable}
+        }
+        $key=$date+'|'+$row.session
+        if($unique.ContainsKey($key) -or $row.session -lt 1 -or $row.requests -lt 1 -or $row.cached -gt $row.input -or $row.total -ne ($row.input+$row.output)){return $unavailable}
+        $unique[$key]=$true
+        $safeRows.Add([ordered]@{date=$date;session=$row.session;requests=$row.requests;input=$row.input;cached=$row.cached;output=$row.output;total=$row.total})
+      }
+      if($safeRows.Count -and $summary.status -in @('unavailable','empty')){return $unavailable}
+      if($summary.status -eq 'ok' -and (-not $safeRows.Count -or $summary.skipped)){return $unavailable}
+      return [ordered]@{schema=1;status=[string]$summary.status;files=$summary.files;skipped=$summary.skipped;rows=$safeRows.ToArray()}
+    } catch {return $unavailable}
+  }
+  $dshSummary=ReadDshSummary $codexHome $endDay
+  if($null -ne $dshSummary){$data.dsh=$dshSummary;MarkPhase 'dsh'}
   MarkPhase 'prepareOutput'
   $data.refresh.historyWritesReused=$historyReuse.files
   $data.refresh.coveredRecordsReleased=$coveredRecordsReleased

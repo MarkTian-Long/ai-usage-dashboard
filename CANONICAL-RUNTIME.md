@@ -12,6 +12,12 @@
 
 历史留存不改变统计口径。存储格式变化需分别适配输入，再统一去重；没有固定日期分段累计规则。已提交历史无法读取且源日志不存在时，拒绝生成缩短历史的新快照。切换 SourceRoot 使用隔离历史，不能自动把旧输出目录中的孤立缓存当作新来源。
 
+## 可选 DSH 数据源
+
+跨工具统计只在同一入口展示。可选采集源为 tools/dsh-usage.cjs，由现有刷新脚本在本地配置与当前来源匹配时隐式调用。运行 node tests/Test-DshUsage.cjs 和 node tests/Test-SourceView.cjs，使用合成记录覆盖继承与副本、缺失来源、时间范围、筛选保留以及输入校验。源配置或辅助程序不可用时，Codex 的原有统计仍可刷新。网页不读取本机文件路径。
+
+留存统计由最多 3 个工作线程分批读取，每批最多 8 份。校验、兼容解析与原有清单顺序保持一致，合并在主线程完成。修改此链路后用 PowerShell 5.1 和 7 运行 tests/Test-HistoryRetention.ps1，覆盖跨批次重复记录与损坏文件恢复。
+
 ## 当前 UI 契约
 
 在 Token 总览中，Token 构成占比、模型 Token 占比和推理强度 Token 占比横向展示于柱状图上方；Token 构成占比必须包含 Cache、Fresh、Output 和 Reasoning（标明为 Output 子集）。

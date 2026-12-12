@@ -2,9 +2,17 @@
 
 [中文](README.md) | [English](README.en.md)
 
-An AI usage dashboard currently using Codex as its data source. It scans local Codex JSONL files read-only on Windows and displays tokens, tasks, compaction statistics, and Skill instruction reads at `http://127.0.0.1:8765/`. Skill metrics identify commands that read `SKILL.md` in tool calls; they do not prove actual Skill invocation or task success. The application does not read authentication files or upload data, and does not save or display conversation text, full tool arguments, or tool output. Usernames and absolute local paths are not stored in plaintext or displayed. Resume context, including the working directory, is stored only locally under the current Windows user's DPAPI encryption.
+Local usage dashboard for Codex and optionally DSH. It scans local Codex JSONL files read-only on Windows and displays tokens, tasks, compaction statistics, and Skill instruction reads at `http://127.0.0.1:8765/`. Skill metrics identify commands that read `SKILL.md` in tool calls; they do not prove actual Skill invocation or task success. The application does not read authentication files or upload data, and does not save or display conversation text, full tool arguments, or tool output. Usernames and absolute local paths are not stored in plaintext or displayed. Resume context, including the working directory, is stored only locally under the current Windows user's DPAPI encryption.
 
 This is the English repository overview. The dashboard interface and linked detailed guides are currently primarily in Chinese.
+
+## Cross-tool usage
+
+The fifth tab switches between a combined view, Codex task tokens (including ordinary subagents, excluding automated approval reviews) and DSH tokens. Set SourceRoot and the optional DshSessionRoot and DshNodePath in the ignored local configuration. Use a local DSH sessions directory and Node.js 24+ with built-in Zstandard support. The generator scans existing DSH v4 files on refresh, excludes inherited pre-creation events and counts one usage entry per session and sequence. Input includes cache reads and writes. Coverage can shrink if DSH files disappear. Compare observed counts only. Prices, task success and account quotas cannot be inferred.
+
+Open **跨工具统计 · Codex + DSH** to compare daily usage and each tool's share. Selecting one tool anchors the full history range to its first observed date and shows peak usage, averages per observed day and session, and cache reads as a percentage of input. The metric selector changes the chart only. Incomplete sources suppress the share comparison. A truncated frame excludes its entire file until a subsequent refresh can read it. Codex history is read and verified in small parallel batches, then merged in manifest order without changing the storage format.
+
+Run `node tests/Test-DshUsage.cjs` and `node tests/Test-SourceView.cjs` for synthetic DSH and cross-tool checks.
 
 ## Repository boundary
 
