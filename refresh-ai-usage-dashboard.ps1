@@ -553,6 +553,110 @@ public static class AiUsageEventOpsV1 {
         return result;
     }
 }
+// Delivery v1 allows only literal ASCII keys, dates, enums and integers. Read
+// this subset strictly to reject duplicate keys and avoid host date/number
+// coercion. This adapter is outside the event-extractor fingerprint.
+public sealed class AiUsageDeliveryV1 {
+    private const long Safe = 9007199254740991L;
+    private static readonly string[] Counts = {
+        "eligible","first","known","usable","rework","feedbackKnown","corrected","corrections","proactive",
+        "recurrenceChecks","recurrences","incomparable","diagnosticChecks","diagnosticReturns",
+        "firstTimeN","firstTimeMs","timeN","timeMs","tokenN","tokens","issues"
+    };
+    private readonly string text;
+    private int at;
+    private AiUsageDeliveryV1(string json) {text=json;}
+    private static void Require(bool valid) {if(!valid)throw new FormatException("Invalid delivery summary");}
+    private void Space() {while(at<text.Length && " \t\r\n".IndexOf(text[at])>=0)at++;}
+    private bool Eat(char c) {
+        Space();if(at>=text.Length || text[at]!=c)return false;
+        at++;return true;
+    }
+    private string Label() {
+        Require(Eat('"'));int end=text.IndexOf('"',at);
+        Require(end>=at && end-at<=32);
+        string word=text.Substring(at,end-at);at=end+1;return word;
+    }
+    private long Count() {
+        if(Eat('0'))return 0;
+        int start=at;
+        while(at<text.Length && text[at]>='0' && text[at]<='9')at++;
+        Require(at>start && at-start<=16);
+        long n=long.Parse(text.Substring(start,at-start),NumberStyles.None,CultureInfo.InvariantCulture);
+        Require(n<=Safe);return n;
+    }
+    private Dictionary<string,object> Row(long[] totals) {
+        Require(Eat('{'));
+        var row=new Dictionary<string,object>();
+        var n=new Dictionary<string,long>();
+        do {
+            string key=Label();Require(Eat(':'));
+            if(key=="date" || key=="origin")row.Add(key,Label());
+            else {
+                int i=Array.IndexOf(Counts,key);Require(i>=0);
+                long value=Count();Require((totals[i]+=value)<=Safe);
+                n.Add(key,value);row.Add(Counts[i],value);
+            }
+        } while(Eat(','));
+        Require(Eat('}') && row.Count==Counts.Length+2);
+        string date=(string)row["date"],origin=(string)row["origin"];
+        Require(origin=="prospective" || origin=="retrospective");
+        Require(date==DateTime.ParseExact(date,"yyyy-MM-dd",CultureInfo.InvariantCulture).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+        long eligible=n["eligible"];
+        Require(n["usable"]+n["rework"]==n["known"] && n["known"]<=n["first"] && n["first"]<=eligible &&
+            n["corrected"]<=n["feedbackKnown"] && n["feedbackKnown"]<=eligible && n["corrections"]>=n["corrected"] &&
+            (n["corrected"]>0 || n["corrections"]==0) && n["proactive"]<=eligible &&
+            n["recurrences"]<=n["recurrenceChecks"] && n["diagnosticReturns"]<=n["diagnosticChecks"] &&
+            n["firstTimeN"]<=n["first"] && (n["firstTimeN"]>0 || n["firstTimeMs"]==0) &&
+            n["timeN"]<=n["known"] && (n["timeN"]>0 || n["timeMs"]==0) && n["tokenN"]<=n["known"] && (n["tokenN"]>0 || n["tokens"]==0) &&
+            (eligible>0 || n["recurrenceChecks"]>0 || n["incomparable"]>0 || n["diagnosticChecks"]>0 || n["issues"]>0));
+        return row;
+    }
+    private object Summary(string endDay) {
+        var seen=new HashSet<string>();var days=new HashSet<string>();var rows=new List<object>();
+        var totals=new long[Counts.Length];string status=null,stamp=null,last="";
+        Require(Eat('{'));
+        do {
+            string key=Label();Require(seen.Add(key) && Eat(':'));
+            if(key=="schema")Require(Count()==1);
+            else if(key=="status")status=Label();
+            else if(key=="asOf"){
+                if(Eat('n')){Require(String.CompareOrdinal(text,at,"ull",0,3)==0);at+=3;}
+                else stamp=Label();
+            } else if(key=="rows"){
+                Require(Eat('['));
+                if(!Eat(']')){
+                    do {
+                        var row=Row(totals);string day=(string)row["date"];
+                        Require(days.Add(day+"|"+row["origin"]));
+                        if(String.CompareOrdinal(day,last)>0)last=day;
+                        rows.Add(row);
+                    } while(Eat(','));
+                    Require(Eat(']'));
+                }
+            } else Require(false);
+        } while(Eat(','));
+        Require(Eat('}') && seen.Count==4);Space();Require(at==text.Length);
+        if(status=="missing" || status=="invalid")Require(stamp==null && rows.Count==0);
+        else {
+            Require((status=="ok" || status=="partial") && stamp!=null &&
+                System.Text.RegularExpressions.Regex.IsMatch(stamp,@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+08:00\z"));
+            DateTime.ParseExact(stamp.Substring(0,19),"yyyy-MM-dd'T'HH:mm:ss",CultureInfo.InvariantCulture);
+            string day=stamp.Substring(0,10);
+            Require(String.CompareOrdinal(last,day)<=0 && String.CompareOrdinal(day,endDay)<=0);
+        }
+        return new Dictionary<string,object>{{"schema",1},{"status",status},{"asOf",stamp},{"rows",rows.ToArray()}};
+    }
+    public static object Read(string path,string endDay) {
+        using(var stream=new System.IO.FileStream(path,System.IO.FileMode.Open,System.IO.FileAccess.Read,System.IO.FileShare.Read|System.IO.FileShare.Delete)){
+            Require(stream.Length>0 && stream.Length<=8*1024*1024);
+            using(var reader=new System.IO.StreamReader(stream,new UTF8Encoding(false,true),false)){
+                string json=reader.ReadToEnd();if(json.Length>0 && json[0]=='\uFEFF')json=json.Substring(1);
+                return new AiUsageDeliveryV1(json).Summary(endDay);
+            }
+        }
+    }
+}
 public sealed class AiUsageNativeDocumentV1 {
     public object version,parser,schema,source;
     public object[] events;
@@ -1897,6 +2001,27 @@ public sealed class AiUsageAppendReaderV1 : IDisposable {
   }
   $dshSummary=ReadDshSummary $codexHome $endDay
   if($null -ne $dshSummary){$data.dsh=$dshSummary;MarkPhase 'dsh'}
+  # Only the current source may supply delivery data. No account-level fallback.
+  function ReadDeliverySummary([string]$codexPath,[string]$asOfDay){
+    $unavailable=[ordered]@{schema=1;status='invalid';asOf=$null;rows=@()}
+    try {
+      $root=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($codexPath)
+      $path=[IO.Path]::GetPathRoot($root)
+      if($path.StartsWith('\\') -or [IO.DriveInfo]::new($path).DriveType -eq [IO.DriveType]::Network){return $unavailable}
+      $parts=@($root.Substring($path.Length).Split([char[]]'\/',[StringSplitOptions]::RemoveEmptyEntries))
+      foreach($part in ($parts+@('user-work','harness-maintenance','work','delivery-evidence','summary.json'))){
+        $path=[IO.Path]::Combine($path,$part)
+        $attrs=[IO.File]::GetAttributes((DiskPath $path))
+        if($attrs -band [IO.FileAttributes]::ReparsePoint){return $unavailable}
+      }
+      return [AiUsageDeliveryV1]::Read((DiskPath $path),$asOfDay)
+    } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] {
+      $unavailable.status='missing'
+    } catch {}
+    return $unavailable
+  }
+  $data.delivery=ReadDeliverySummary $codexHome $endDay
+  MarkPhase 'delivery'
   MarkPhase 'prepareOutput'
   $data.refresh.historyWritesReused=$historyReuse.files
   $data.refresh.coveredRecordsReleased=$coveredRecordsReleased

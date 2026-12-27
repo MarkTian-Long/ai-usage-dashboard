@@ -91,6 +91,9 @@ Project conventions for dates, default scope, reset, retained views, and Chinese
 
 ```powershell
 node .\tests\Test-Frontend.cjs
+node .\tests\Test-DeliveryView.cjs
+powershell -NoProfile -NonInteractive -File .\tests\Test-DeliverySummary.ps1
+pwsh -NoProfile -NonInteractive -File .\tests\Test-DeliverySummary.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Generator.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-TokenAttribution.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-TokenFallback.ps1
@@ -107,3 +110,5 @@ The generator, frontend, and service tests above use synthetic data. Optional `t
 The Mechanism Usage tab summarizes recognizable checkpoint/event-file read and write requests, agent-dispatch requests, and workspace-validation requests. It reports deduplicated observed turns, main sessions and the last observation within an independent date range. These are action-request proxies, not execution success or mechanism effectiveness. Missing data and unobserved activity remain distinct.
 
 The existing local parser, cache and maintenance entry are reused. Event cache v8 rebuilds available logs and keeps strictly known v7 structural history readable; missing original logs cannot supply previously unrecorded mechanism events. No new background task, per-task form, raw conversation export or publication is introduced. See [metric definitions](docs/mechanism-metrics.md).
+
+Delivery outcomes share the tab’s date filter and use a separate local summary. Prospective tracking and retrospective reviews show first-delivery results, user corrections, recurrence, elapsed time and token use separately. Daily details flag missing evidence. Pending deliveries and unknown outcomes stay in scope. The six action counts remain available without a delivery summary.

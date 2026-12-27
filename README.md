@@ -95,12 +95,17 @@ Skill 页签提供去重总览、每日趋势、来源分布和审计明细；�
 
 继续复用本地日志、当前缓存与既有维护入口，不新增后台任务或每任务填报。事件缓存升至v8，仍可严格读取已知v7指纹的旧Token/Skill历史；可读取的源日志按新规则重建，缺失原日志的历史不补造机制事件。识别边界、去重和覆盖说明见[机制观测口径](docs/mechanism-metrics.md)。
 
+同页的“交付效果”沿用日期筛选，单独读取本地交付汇总。前瞻跟踪和历史回看分别展示首交结果、用户纠正、同类复发、用时与 Token 用量。展开“逐日记录与统计口径”可查看待补证日期。尚未首交和结果未知的目标仍保留，缺少汇总时仍可查看六类动作。
+
 ## 验证
 
 `Test-Generator.ps1`、`Test-HistoryRetention.ps1`、`Test-NativeRefresh.ps1` 与 `Test-TokenFallback.ps1` 默认成功时只保留临时输出根下最近一次摘要（`latest-result.json` 或 `latest-results.json`），回收本轮合成输入、输出和日志；失败或显式指定 `-KeepArtifacts` 时保留完整运行目录。`-TestOutputRoot` 仍可指定，需要长期保留的结果应另行归位。生成器的元数据样本保持项目内隔离与祖先目录检查，成功后回收；`tests/fixtures/` 基础夹具继续保留。
 
 ```powershell
 node .\tests\Test-Frontend.cjs
+node .\tests\Test-DeliveryView.cjs
+powershell -NoProfile -NonInteractive -File .\tests\Test-DeliverySummary.ps1
+pwsh -NoProfile -NonInteractive -File .\tests\Test-DeliverySummary.ps1
 node .\tests\Test-DshUsage.cjs
 node .\tests\Test-SourceView.cjs
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Mechanisms.ps1

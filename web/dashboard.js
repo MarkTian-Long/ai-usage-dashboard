@@ -747,10 +747,55 @@ function exportSkillAudit() {
     q('#skillExportState').textContent = '已导出当前筛选的审计快照，仅包含汇总数据。';
   } catch (error) { q('#skillExportState').textContent = '导出失败：' + failureMessage(error); }
 }
-function mechanismDateRange(mechanisms, view) {
-  if (!mechanisms || view.preset === 'custom') return { start: view.start, end: view.end };
-  const first = mechanisms.activity.reduce((date, row) => row.date < date ? row.date : date, mechanisms.asOf);
-  return presetDateRange(mechanisms.asOf, view.preset, first, view);
+// dashboard-delivery-contract-v1: separate task outcomes from observed actions.
+const DELIVERY_ORIGINS = { prospective: '前瞻跟踪', retrospective: '历史回看' };
+const DELIVERY_COUNTS = ['eligible', 'first', 'known', 'usable', 'rework', 'feedbackKnown', 'corrected',
+  'corrections', 'proactive', 'recurrenceChecks', 'recurrences', 'incomparable', 'diagnosticChecks',
+  'diagnosticReturns', 'firstTimeN', 'firstTimeMs', 'timeN', 'timeMs', 'tokenN', 'tokens', 'issues'];
+
+// An unavailable optional summary must neither block other views nor carry arbitrary text into the page.
+function deliverySnapshot(source, asOf) {
+  const invalid = { schema: 1, status: 'invalid', asOf: null, rows: [] };
+  const fields = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value, key));
+  if (!fields(source, ['schema', 'status', 'asOf', 'rows']) || source.schema !== 1 || !Array.isArray(source.rows)) return invalid;
+  if (source.status === 'missing' && source.asOf === null && !source.rows.length) return source;
+  if (!['ok', 'partial'].includes(source.status) || typeof source.asOf !== 'string'
+    || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?\+08:00$/.test(source.asOf)
+    || !calendarDate(source.asOf.slice(0, 10)) || source.asOf.slice(0, 10) > asOf) return invalid;
+  const seen = new Set(), keys = ['date', 'origin', ...DELIVERY_COUNTS];
+  const sums = { prospective: {}, retrospective: {} };
+  for (const row of source.rows) {
+    if (!fields(row, keys) || !calendarDate(row.date) || row.date > source.asOf.slice(0, 10)
+      || typeof row.origin !== 'string' || !Object.prototype.hasOwnProperty.call(DELIVERY_ORIGINS, row.origin)) return invalid;
+    const id = row.date + row.origin;
+    if (seen.has(id)) return invalid;
+    seen.add(id);
+    for (const key of DELIVERY_COUNTS) {
+      const total = sums[row.origin];
+      if (!Number.isSafeInteger(row[key]) || row[key] < 0) return invalid;
+      total[key] = (total[key] || 0) + row[key];
+      if (!Number.isSafeInteger(total[key])) return invalid;
+    }
+    if (row.usable + row.rework !== row.known || row.known > row.first || row.first > row.eligible
+      || row.corrected > row.feedbackKnown || row.feedbackKnown > row.eligible || row.corrections < row.corrected
+      || !row.corrected && row.corrections || row.proactive > row.eligible || row.recurrences > row.recurrenceChecks
+      || row.diagnosticReturns > row.diagnosticChecks || row.firstTimeN > row.first || !row.firstTimeN && row.firstTimeMs
+      || row.timeN > row.known || row.tokenN > row.known
+      || !row.timeN && row.timeMs || !row.tokenN && row.tokens) return invalid;
+  }
+  return source;
+}
+function mechanismAsOf(mechanisms, delivery) {
+  return mechanisms?.asOf || (delivery?.asOf ? snapshotDay(D) : '');
+}
+function mechanismDateRange(mechanisms, view, delivery = D.delivery) {
+  const asOf = mechanismAsOf(mechanisms, delivery);
+  if (!asOf || view.preset === 'custom') return { start: view.start, end: view.end };
+  const earliest = (date, row) => row.date < date ? row.date : date;
+  const firstAction = (mechanisms?.activity || []).reduce(earliest, asOf);
+  const first = (delivery?.rows || []).reduce(earliest, firstAction);
+  return presetDateRange(asOf, view.preset, first, view);
 }
 function restoreMechanismView(saved = {}) {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
@@ -758,7 +803,7 @@ function restoreMechanismView(saved = {}) {
     start: typeof saved.start === 'string' ? saved.start : '', end: typeof saved.end === 'string' ? saved.end : '' };
   Object.assign(mechanismView, mechanismDateRange(D.mechanisms, mechanismView));
   for (const key of ['preset', 'start', 'end']) q('#mechanism' + key[0].toUpperCase() + key.slice(1)).value = mechanismView[key];
-  q('#mechanismStart').max = q('#mechanismEnd').max = D.mechanisms?.asOf || '';
+  q('#mechanismStart').max = q('#mechanismEnd').max = mechanismAsOf(D.mechanisms, D.delivery);
 }
 function changeMechanismFilters(dateChanged = false) {
   if (dateChanged) q('#mechanismPreset').value = 'custom';
@@ -793,21 +838,130 @@ function buildMechanismReport(mechanisms, filters) {
     rows: [...rows.values()].map(row => ({ mechanism: row.mechanism, label: row.label, observedTurns: row.observedTurns,
       mainTasks: row.tasks.size, lastObservedDate: row.lastObservedDate })) };
 }
+function buildDeliveryReport(delivery, filters) {
+  const rows = delivery.rows.filter(row => row.date >= filters.start && row.date <= filters.end
+    && (row.eligible || row.recurrenceChecks || row.incomparable || row.diagnosticChecks || row.issues));
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.origin)) groups.set(row.origin, { origin: row.origin });
+    const sum = groups.get(row.origin);
+    for (const key of DELIVERY_COUNTS) sum[key] = (sum[key] || 0) + row[key];
+  }
+  return { rows: rows.sort((a, b) => b.date.localeCompare(a.date) || a.origin.localeCompare(b.origin)),
+    groups: Object.keys(DELIVERY_ORIGINS).filter(key => groups.has(key)).map(key => groups.get(key)) };
+}
+const deliveryNumber = n => n.toLocaleString('zh-CN');
+function deliveryTime(ms) {
+  if (ms > 0 && ms < 1000) return '不足 1 秒';
+  const [unit, size] = ms >= 3600000 ? [' 小时', 3600000] : ms >= 60000 ? [' 分钟', 60000] : [' 秒', 1000];
+  return (ms / size).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + unit;
+}
+function deliveryOutcome(row) {
+  const n = deliveryNumber;
+  const breakdown = [
+    ['usable', '直接可用', row.usable, row.known], ['rework', '需返工', row.rework, row.known],
+    ['pending', '结果未知', row.first - row.known, true], ['open', '尚未首交', row.eligible - row.first, true]
+  ];
+  const bar = breakdown.map(([key, , value]) => '<span class="delivery-' + key + '" style="flex-grow:' + value + '"></span>').join('');
+  const labels = breakdown.map(([key, label, value, observed]) => '<span><i class="delivery-' + key + '" aria-hidden="true"></i>'
+    + label + ' <b>' + (observed ? n(value) : '未知') + '</b></span>').join('');
+  return '<div class="delivery-track" aria-hidden="true">' + bar + '</div><div class="delivery-key">' + labels + '</div>';
+}
+function deliveryGroup(row) {
+  const n = deliveryNumber;
+  const metric = (name, value, detail) => '<div><dt>' + name + '</dt><dd><b>' + value + '</b>'
+    + (detail ? '<span>' + detail + '</span>' : '') + '</dd></div>';
+  let body = '';
+  if (row.eligible) {
+    body = '<p class="delivery-scope">纳入 <b>' + n(row.eligible) + '</b> 个目标，已首交 ' + n(row.first)
+      + ' 个，结果已知 ' + n(row.known) + ' 个</p>' + deliveryOutcome(row);
+  } else {
+    body = '<p class="delivery-scope">本期未见新纳入的交付目标。</p>';
+  }
+  let metrics = '';
+  if (row.eligible) {
+    const corrected = row.feedbackKnown ? n(row.corrected) + ' 个目标，共 ' + n(row.corrections) + ' 次' : '未知';
+    const coverage = '已核 ' + n(row.feedbackKnown) + ' 个，未知 ' + n(row.eligible - row.feedbackKnown) + ' 个';
+    metrics += metric('用户纠正', corrected, coverage + (row.proactive ? ' · 交付前主动修正涉及 ' + n(row.proactive) + ' 个目标' : ''));
+  }
+  if (row.eligible || row.recurrenceChecks || row.incomparable) {
+    const recurrence = row.recurrenceChecks ? n(row.recurrenceChecks) + ' 次可比复查，复发 ' + n(row.recurrences) + ' 次' : '暂无可比复查';
+    metrics += metric('同类复发', recurrence, row.incomparable ? n(row.incomparable) + ' 次不可比，已排除' : '');
+  }
+  if (row.eligible) {
+    const elapsed = (ms, count) => count ? deliveryTime(ms / count) + '（' + n(count) + ' 个目标）' : '未知';
+    metrics += metric('平均用时', '到首交 ' + elapsed(row.firstTimeMs, row.firstTimeN), '到首次可用 ' + elapsed(row.timeMs, row.timeN));
+    const average = !row.tokenN ? '未知' : row.tokens && row.tokens < row.tokenN ? '平均不足 1' : '平均 ' + n(row.tokens / row.tokenN);
+    metrics += metric('Token 用量', average,
+      row.tokenN ? '全程归属明确的 ' + n(row.tokenN) + ' 个目标，共 ' + n(row.tokens) + ' Token' : '缺少全程归属记录');
+  }
+  if (metrics) body += '<dl class="delivery-metrics">' + metrics + '</dl>';
+  if (row.diagnosticChecks) body += '<p class="note">原问题复验 ' + n(row.diagnosticChecks)
+    + ' 次，再现 ' + n(row.diagnosticReturns) + ' 次。单独记录，不计入同类复发。</p>';
+  const advice = [];
+  if (row.issues) advice.push('证据缺 ' + n(row.issues) + ' 项，按下方日期核对原任务记录');
+  if (row.recurrences) advice.push('同因问题再次出现，复核原修复措施');
+  else if (row.rework) advice.push('回查首次交付需返工的原因');
+  if (row.diagnosticReturns) advice.push('重新检查未通过的原问题复验');
+  if (advice.length) body += '<p class="delivery-action">' + advice.join('。') + '。</p>';
+  else if (row.first > row.known) body += '<p class="note">结果未知的目标，待有明确反馈或使用证据后再判断。</p>';
+  return '<section data-origin="' + row.origin + '"><h3>' + DELIVERY_ORIGINS[row.origin] + '</h3>' + body + '</section>';
+}
+function deliveryDay(row) {
+  const n = deliveryNumber;
+  const cell = (name, text) => '<td data-label="' + name + '">' + text + '</td>';
+  const outcome = row.known ? '可用 ' + n(row.usable) + ' · 返工 ' + n(row.rework) : '';
+  const pending = row.first > row.known ? '未知 ' + n(row.first - row.known) : '';
+  return '<tr><th scope="row">' + Esc(row.date) + ' · ' + DELIVERY_ORIGINS[row.origin] + '</th>'
+    + cell('纳入目标', row.eligible ? n(row.eligible) + ' 个 · 已首交 ' + n(row.first) : '未纳入新目标')
+    + cell('首交结果', [outcome, pending].filter(Boolean).join(' · ') || (row.eligible ? '尚未首交' : '—'))
+    + cell('用户纠正', row.feedbackKnown ? n(row.corrections) + ' 次 · 已核 ' + n(row.feedbackKnown) + ' 个目标' : row.eligible ? '未知' : '—')
+    + cell('同类复发', row.recurrenceChecks ? n(row.recurrences) + ' / ' + n(row.recurrenceChecks) + ' 次' : '无可比复查')
+    + cell('原问题复验', row.diagnosticChecks ? '再现 ' + n(row.diagnosticReturns) + ' / ' + n(row.diagnosticChecks) + ' 次' : '—')
+    + cell('证据缺项', row.issues ? n(row.issues) + ' 项' : '未发现') + '</tr>';
+}
+function renderDelivery(delivery, filters, error) {
+  const stamp = q('#deliveryAsOf'), notice = q('#deliveryNotice'), groups = q('#deliveryGroups'), days = q('#deliveryRows');
+  stamp.textContent = ''; groups.innerHTML = ''; days.innerHTML = '';
+  q('#deliveryDetails').classList.add('hidden');
+  notice.classList.toggle('delivery-warning', Boolean(error) || ['partial', 'invalid'].includes(delivery?.status));
+  if (error) { notice.textContent = '日期范围无效，调整后再查看交付效果。'; return; }
+  if (!delivery) { notice.textContent = '当前快照未接入交付效果。请刷新看板后再查看。'; return; }
+  if (delivery.status === 'missing') { notice.textContent = '缺少本地交付汇总。有可核验的任务记录后，生成汇总并刷新看板。'; return; }
+  if (delivery.status === 'invalid') { notice.textContent = '交付汇总不可用。请核对原记录和汇总格式，重新生成后刷新看板。'; return; }
+  stamp.textContent = '交付汇总更新于 ' + delivery.asOf.slice(0, 16).replace('T', ' ') + '（上海时间）';
+  const report = buildDeliveryReport(delivery, filters);
+  const notes = [];
+  if (delivery.status === 'partial') notes.push('汇总不完整，仅展示可核实的记录。');
+  if (delivery.asOf.slice(0, 10) < filters.end) notes.push('汇总更新日之后的情况未知。');
+  if (!report.rows.length) {
+    notes.push(delivery.rows.length && filters.preset !== 'all' ? '所选日期没有可用记录，可切换到全部历史。' : '尚无交付或复查记录，暂不能判断效果。');
+  } else {
+    if (!report.groups.some(row => row.origin === 'prospective')) notes.push('本期没有前瞻记录。');
+    if (report.groups.some(row => row.origin === 'retrospective')) notes.push('历史回看只反映已有证据，不能推断当前效果。');
+    if (report.groups.some(row => row.eligible)) notes.push('纳入所有已识别目标，未反馈也保留。比较用时和用量须先确认范围与质量相当。');
+    groups.innerHTML = report.groups.map(deliveryGroup).join('');
+    days.innerHTML = report.rows.map(deliveryDay).join('');
+    q('#deliveryDetails').classList.remove('hidden');
+  }
+  notice.textContent = notes.join('');
+}
 function renderMechanisms() {
-  const available = Boolean(D.mechanisms);
+  const asOf = mechanismAsOf(D.mechanisms, D.delivery), available = Boolean(asOf);
   qa('#mechanismPreset,#mechanismStart,#mechanismEnd,#mechanismReset').forEach(element => { element.disabled = !available; });
   q('#mechanismCards').classList.add('hidden'); q('#mechanismTable').classList.add('hidden');
   q('#mechanismEmpty').classList.remove('hidden');
-  q('#mechanismRange').textContent = available ? '快照截至 ' + D.mechanisms.asOf + '（Asia/Shanghai） · 当前范围：'
+  q('#mechanismRange').textContent = available ? '快照截至 ' + asOf + '（Asia/Shanghai） · 当前范围：'
     + (calendarDate(mechanismView.start) ? mechanismView.start : '—') + ' 至 ' + (calendarDate(mechanismView.end) ? mechanismView.end : '—')
     + '（含首尾） · 不受 Token / Skill 筛选影响。' : '';
-  q('#mechanismFilterMessage').textContent = '默认近 30 天；重置筛选只恢复本页日期。历史覆盖未知，未观测不能解释为未使用。';
-  if (!available) {
+  const error = available ? mechanismRangeError({ asOf }, mechanismView) : '';
+  q('#mechanismFilterMessage').textContent = error || '默认近 30 天，重置筛选只恢复本页日期。交付效果和动作记录分别统计，不能据此判断因果。';
+  renderDelivery(D.delivery, mechanismView, error);
+  if (!D.mechanisms) {
     q('#mechanismRows').innerHTML = ''; q('#mechanismCards').innerHTML = ''; q('#mechanismSummary').textContent = '';
     q('#mechanismEmpty').textContent = '当前快照未提供，刷新后可见。不能按零次解读。'; return;
   }
-  const error = mechanismRangeError(D.mechanisms, mechanismView);
-  if (error) { q('#mechanismRows').innerHTML = ''; q('#mechanismEmpty').textContent = error; q('#mechanismFilterMessage').textContent = error; return; }
+  if (error) { q('#mechanismRows').innerHTML = ''; q('#mechanismEmpty').textContent = error; return; }
   const report = buildMechanismReport(D.mechanisms, mechanismView), sum = report.summary;
   cards('#mechanismCards', [['包含动作的轮次', sum.observedTurns, '跨动作类别取并集'], ['涉及主任务', sum.mainTasks, '各行主任务不相加']]);
   q('#mechanismCards').classList.remove('hidden'); q('#mechanismTable').classList.remove('hidden');
@@ -1162,6 +1316,9 @@ function validateData(data) {
   if (!data.compactions.every(identity)) throw Error('上下文压缩数据格式无效');
   if (Object.prototype.hasOwnProperty.call(data, 'skills')) validateSkills(data.skills);
   if (Object.prototype.hasOwnProperty.call(data, 'mechanisms')) validateMechanisms(data.mechanisms);
+  if (Object.prototype.hasOwnProperty.call(data, 'delivery')) {
+    data = { ...data, delivery: deliverySnapshot(data.delivery, data.mechanisms?.asOf || snapshotDay(data)) };
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'dsh')) validateDsh(data.dsh, snapshotDay(data));
   return data;
 }

@@ -132,6 +132,58 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .skill-filter-message { flex-basis: 100%; margin: 0; }
 .skill-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .mechanism-panel { margin-top: 14px; }
+.mechanism-panel .skill-method { margin: 0 0 12px; }
+.delivery-panel { margin-bottom: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.delivery-panel .note { color: #52617c; margin: 8px 0 0; }
+.delivery-panel .delivery-warning { color: #89571f; }
+.delivery-panel summary:focus-visible, .delivery-days:focus-visible { outline: 3px solid var(--sky); outline-offset: 3px; }
+#deliveryGroups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 18px; }
+#deliveryGroups section { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; min-width: 0; }
+#deliveryGroups h3 { font-size: 14px; line-height: 1.55; margin: 0; }
+#deliveryGroups [data-origin=prospective] h3 { color: var(--blue); }
+.delivery-scope { margin: 5px 0 0; line-height: 1.6; font-size: 13px; }
+.delivery-scope b { font-size: 18px; }
+.delivery-track { height: 10px; display: flex; overflow: hidden; border-radius: 5px; margin-top: 10px; }
+.delivery-track span { flex-basis: 0; }
+.delivery-usable { background: var(--green); }
+.delivery-rework { background: #d38329; }
+.delivery-pending { background: #8096b9; }
+.delivery-open { background: var(--line); }
+.delivery-key { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 12px; margin: 9px 0 12px; color: #52617c; }
+.delivery-key i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
+.delivery-key b { color: var(--ink); font-size: 14px; margin-left: 2px; }
+.delivery-metrics { margin: 8px 0 0; font-size: 13px; line-height: 1.6; }
+.delivery-metrics > div { padding: 7px 0; display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; border-top: 1px solid var(--line); }
+.delivery-metrics dt, .delivery-metrics dd span { color: #52617c; }
+.delivery-metrics dd { margin: 0; display: flex; align-items: baseline; gap: 2px 14px; flex-wrap: wrap; }
+.delivery-metrics dd span { font-size: 12px; }
+.delivery-action { margin: 9px 0 0; padding: 7px 10px; border-left: 3px solid #d38329; color: #7a4b15; background: #fff8ed; line-height: 1.6; font-size: 13px; }
+#deliveryDetails { margin-top: 14px; }
+.delivery-days { margin-top: 10px; max-height: 320px; overflow: auto; }
+.delivery-days table { width: 100%; font-size: 12px; border-collapse: collapse; table-layout: fixed; }
+.delivery-days caption { color: #52617c; text-align: left; padding: 0 0 8px; }
+.delivery-days th, .delivery-days td { padding: 9px 7px; line-height: 1.6; border-bottom: 1px solid var(--line); text-align: left; }
+.delivery-days thead th { background: #f4f7fc; position: sticky; top: 0; color: #52617c; }
+.delivery-days thead th:first-child { width: 18%; }
+.delivery-days thead th:nth-child(3) { width: 20%; }
+.delivery-days thead th:last-child { width: 9%; }
+@media (min-width: 1040px) {
+  #deliveryGroups section:only-child .delivery-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; }
+}
+@media (max-width: 850px) {
+  .delivery-days table, .delivery-days tbody, .delivery-days caption { display: block; }
+  .delivery-days thead { display: none; }
+  .delivery-days tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .delivery-days th, .delivery-days td { padding: 0; border-bottom: 0; }
+  .delivery-days th { grid-column: 1 / -1; }
+  .delivery-days td::before { content: attr(data-label); display: block; color: #52617c; }
+}
+@media (max-width: 550px) {
+  .delivery-key { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .delivery-metrics > div { grid-template-columns: 78px minmax(0, 1fr); }
+  .delivery-metrics dd { display: grid; }
+  #deliveryGroups { gap: 0; }
+}
 .mechanism-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .mechanism-table-wrap { width: 100%; }
 .mechanism-table { width: 100%; border-collapse: collapse; table-layout: fixed; }

@@ -191,26 +191,45 @@
       </article>
     </section>
     <section id="mechanism" class="hidden" aria-label="机制使用统计">
-      <article class="panel mechanism-panel">
-        <h2>机制使用</h2>
-        <p class="note skill-proxy-note">统计可识别动作，不代表执行成功或机制有效。仅主任务；旧精简历史可能没有覆盖。</p>
-        <p class="note" id="mechanismRange"></p>
-        <details class="skill-method"><summary>统计口径</summary>
-          <p class="note">仅覆盖当前可用源日志中的六类可识别动作，排除可识别的子代理与自动安全审查。读取、更新、派发和校验记录不证明命令已成功执行。</p>
-          <p class="note">各行按主任务、轮次与动作去重，同一动作跨日出现在所选区间内只计一次。总览的轮次和主任务跨类别取并集，不能把各行相加；最近观测只取当前日期区间。</p>
-          <p class="note">0表示本期未观测到可识别记录，不代表未使用。缺失历史的覆盖范围未知，不能据此计算成功率或有效率。</p>
-        </details>
-      </article>
       <section class="filters mechanism-filters" id="mechanismFilters" aria-label="机制独立筛选">
         <label class="control">日期范围<select id="mechanismPreset"><option value="today">今天</option><option value="days7">近 7 天</option><option value="days30" selected>近 30 天</option><option value="month">本月</option><option value="all">全部历史</option><option value="custom">自定义</option></select></label>
         <label class="control">开始日期<input id="mechanismStart" type="date"></label>
         <label class="control">结束日期<input id="mechanismEnd" type="date"></label>
         <button class="btn" id="mechanismReset">重置筛选</button>
+        <p class="hint skill-filter-message" id="mechanismRange"></p>
         <p class="hint skill-filter-message" id="mechanismFilterMessage" role="status"></p>
       </section>
+      <article class="panel delivery-panel" aria-labelledby="deliveryTitle">
+        <div class="skill-heading">
+          <h2 id="deliveryTitle">交付效果</h2>
+          <span class="note" id="deliveryAsOf"></span>
+        </div>
+        <p class="note" id="deliveryNotice" role="status"></p>
+        <div id="deliveryGroups"></div>
+        <details class="skill-method hidden" id="deliveryDetails">
+          <summary>逐日记录与统计口径</summary>
+          <p class="note">前瞻从任务进行时开始跟踪，回看只复核已有证据。每个任务的同一交付目标只算一次，按首次纳入日归组。范围含主动登记和独立核查补入的目标，不限于收到反馈的目标。后续证据可更新原日期的结果。</p>
+          <p class="note">首交指第一次交给用户的版本。只有明确反馈或使用证据才能判定可用或返工。用户纠正可以发生在首交前，同一目标可被纠正多次。沉默不能证明可用或零纠正。等待反馈不计入证据缺项。</p>
+          <p class="note">同类复发按复查日统计，只算修复后的可比机会。尚无机会、问题持续未修和范围变化等单列为不可比。原问题的诊断复验另计。</p>
+          <p class="note">用时分别从开始算到首次交付、首次可用，各自按计时完整的目标求平均。首次可用时间和 Token 用量只纳入首交结果已知的样本，用量还须能核实全程归属。各项样本可能不同，用量不能直接换算费用。</p>
+          <div class="delivery-days" tabindex="0" role="region" aria-label="逐日交付记录">
+            <table>
+              <caption>按日期与来源分列。空白日期没有记录，不能据此认定没有交付。</caption>
+              <thead><tr><th scope="col">日期与来源</th><th scope="col">纳入目标</th><th scope="col">首交结果</th><th scope="col">用户纠正</th><th scope="col">同类复发</th><th scope="col">原问题复验</th><th scope="col">证据缺项</th></tr></thead>
+              <tbody id="deliveryRows"></tbody>
+            </table>
+          </div>
+        </details>
+      </article>
       <section class="cards mechanism-cards hidden" id="mechanismCards" aria-label="机制观测总览"></section>
       <article class="panel mechanism-panel">
         <h2>可观测动作</h2>
+        <p class="note skill-proxy-note">统计可识别动作，不代表执行成功或机制有效。仅主任务；旧精简历史可能没有覆盖。</p>
+        <details class="skill-method"><summary>动作统计口径</summary>
+          <p class="note">仅覆盖当前可用源日志中的六类可识别动作，排除可识别的子代理与自动安全审查。读取、更新、派发和校验记录不证明命令已成功执行。</p>
+          <p class="note">各行按主任务、轮次与动作去重，同一动作跨日出现在所选区间内只计一次。总览的轮次和主任务跨类别取并集，不能把各行相加；最近观测只取当前日期区间。</p>
+          <p class="note">动作栏的 0 表示本期未观测到可识别记录，不代表未使用。缺失历史的覆盖范围未知，不能据此计算成功率或有效率。</p>
+        </details>
         <p class="skill-empty note" id="mechanismEmpty" role="status"></p>
         <div class="mechanism-table-wrap hidden" id="mechanismTable">
           <table class="mechanism-table">
